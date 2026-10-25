@@ -33,6 +33,10 @@ ENV/
 
 # 云端 LLM 后处理配置（含 API Key，绝不入库；模板见 examples/llm-cloud.json.example）
 llm.json
+llm.json.bak.*
+# SiliconFlow 私有凭据及其备份，绝不入库
+asr-secrets.json
+asr-secrets.json.bak.*
 
 # Runtime/user data
 *.log

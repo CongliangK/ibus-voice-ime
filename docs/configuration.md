@@ -49,10 +49,18 @@
 `config.py` 与 `defaults.json` 之间还有一张双向锁（ENV_MAP ↔ 叶子集合，
 见 `tests/test_config.py`）保证文档表不漂移。
 
-**密钥与敏感信息不进任何 JSON**：API Key 由环境变量 / Bitwarden Secrets
-Manager 在运行时注入；config.json 里持久化的只有 BWS **密钥名**
-（`asr.*.api_key_secret`）。LLM 连接配置走 `~/.config/ibus-voice-ime/llm.json`
-（`setup-llm-cloud.sh` 体系，0600，gitignore）。
+**普通配置与秘密分离**：向导结果 JSON 和普通 `config.json` 绝不存 API Key；其中只有开关、模型等非秘密字段与 BWS **密钥名**（`asr.*.api_key_secret`）。
+- LLM：`python3 scripts/configure-llm-cloud.py` 直接通过 `/dev/tty` 询问地址、模型、预算，以 getpass 隐藏密钥；原子写入 `${XDG_CONFIG_HOME:-~/.config}/ibus-voice-ime/llm.json`（0600；`VOICE_IME_LLM_CONFIG` 覆盖）。
+- SiliconFlow：优先已有环境变量别名 / BWS 注入的环境密钥，再用私有 `${XDG_CONFIG_HOME:-~/.config}/ibus-voice-ime/asr-secrets.json`（0600；`VOICE_IME_ASR_SECRETS_CONFIG` 覆盖；结构 `version: 1, siliconflow: {api_key: …}`）。`PYTHONPATH=src python3 -m ibus_voice_ime.asr.cloud_credentials siliconflow configure` 隐藏录入，已有 key 回车保持；`siliconflow status` 仅报告状态与来源，不输出密钥。就绪状态不代表联网验证或账单/配额可用。
+
+安装向导只记录可选布尔 `llm_configure`（默认 false）和 `qwen_cloud_fallback`（缺省保持已有值），以及可选 `siliconflow_model`（对应 `asr.siliconflow.model`）。`llm_configure=true` 只请求详配；旧 `postprocess` bool/null 继续兼容：已有文件时用户选择的 bool 在 helper 后由应用器更新 enabled，新文件的 null 则采用 helper 默认值。详配保留已有 enabled，不表示自动启用。正常交互安装在确认之后、应用配置之前才调用 helper，失败/取消不继续安装。`--defaults` / `--yes` / `--non-interactive`、prepare-only、reconfigure 不新增秘密交互；dry-run 不调用 helper、不索要或使用密钥、不写秘密文件或联网，保留旧向导对已有 llm.json 的只读合法性/开关预览。
+
+### LLM 私有配置的输入/输出预算
+
+这些字段属于私有 LLM 配置，不是普通 `config.json` 中遗留的 `llm.*` 开关键：
+- `max_input_tokens`：可选正整数，不设保持旧行为；按 UTF-8 和消息开销保守估计**全部 messages** 的输入 token（含提示词与词典），不是模型精确分词，也不是输入+输出总窗口。超限不截断听写，而是跳过整理，保留完整原文。
+- `max_tokens`：输出 token 上限，范围 16–8192。任何模型的 `finish_reason=length` 都视为截断，保留完整原文，不提交半句。
+- 地址、API Key、模型 ID 及其已有值由 helper 管理，向导和普通配置应用器不转交具体参数或密钥。
 
 ## 渠道选择：asr.backend
 
@@ -151,6 +159,7 @@ PYTHONPATH=src python3 -m ibus_voice_ime.config set asr.prompts.whisper_punctuat
 | `asr.qwen3.port` | `18081` | `VOICE_IME_QWEN_ASR_PORT` | 本地 Qwen3-ASR sidecar |
 | `asr.qwen3.python` | `""`（空） | `VOICE_IME_QWEN_ASR_PYTHON` | sidecar 专用 venv 的 python 路径（switch 脚本自动写入） |
 | `asr.qwen3.model` | `"1.7b"` | `VOICE_IME_QWEN_ASR_MODEL` | 本地 Qwen3-ASR 档位：0.6b / 1.7b |
+| `asr.qwen3.cloud_fallback` | `false` | `VOICE_IME_QWEN_ASR_CLOUD_FALLBACK` | 显式同意后，仅 CUDA 显存不足时当次上传硅基流动；保持本地主渠道，可能计费 |
 | `asr.qwen3.model_path` | `""`（空） | `VOICE_IME_QWEN_ASR_MODEL_PATH` | 本地 Qwen3-ASR sidecar |
 | `asr.qwen3.language` | `null`（动态默认/回退调用点） | `VOICE_IME_QWEN_ASR_LANGUAGE` | 本地 Qwen3-ASR sidecar |
 | `asr.qwen3.dtype` | `"bfloat16"` | `VOICE_IME_QWEN_ASR_DTYPE` | 本地 Qwen3-ASR sidecar |

@@ -58,7 +58,7 @@ class PipWizardSandboxTest(unittest.TestCase):
 
     def test_numbered_official_selection_prints_proxy_hint(self):
         # 非 TTY 编号路径：方案/下载/模型三个回车后，pip 包源输 2 选官方 PyPI。
-        ran = self.wizard(text="\n\n\n2\n" + "\n" * 4)
+        ran = self.wizard(text="\n\n\n2\n" + "\n" * 6)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         result = json.loads(self.result.read_text())
         self.assertEqual(result["voice_plan"], "local-qwen")
@@ -96,13 +96,13 @@ class PipWizardSandboxTest(unittest.TestCase):
         # 管道交互（编号列表降级）：回车=保持 custom；两项菜单编号不变——
         # 1=清华镜像、2=官方 PyPI（与非 custom 态一致），3=保持自定义。
         self.env["VOICE_IME_PIP_INDEX_URL"] = "https://my.internal.mirror/simple"
-        ran = self.wizard(text="\n\n\n\n" + "\n" * 4)
+        ran = self.wizard(text="\n\n\n\n" + "\n" * 6)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         result = json.loads(self.result.read_text())
         self.assertEqual(result["pip_index"], "custom")
         self.assertIn("3) 保持当前自定义 URL", ran.stderr)
         # 显式选 2 = 官方 PyPI（编号不变）
-        ran = self.wizard(text="\n\n\n2\n" + "\n" * 4)
+        ran = self.wizard(text="\n\n\n2\n" + "\n" * 6)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(json.loads(self.result.read_text())["pip_index"], "official")
 
@@ -138,12 +138,12 @@ class PipWizardSandboxTest(unittest.TestCase):
         self.assertEqual(json.loads(self.result.read_text())["pip_index_url"],
                          "https://persisted.example/simple")
         # 显式改选官方（管道输 2）：URL 字段为空。
-        self.wizard(text="\n\n\n2\n" + "\n" * 4)
+        self.wizard(text="\n\n\n2\n" + "\n" * 6)
         result = json.loads(self.result.read_text())
         self.assertEqual(result["pip_index"], "official")
         self.assertEqual(result["pip_index_url"], "")
         # 显式改选清华（管道输 1）：URL 字段同样为空。
-        self.wizard(text="\n\n\n1\n" + "\n" * 4)
+        self.wizard(text="\n\n\n1\n" + "\n" * 6)
         result = json.loads(self.result.read_text())
         self.assertEqual(result["pip_index"], "tsinghua")
         self.assertEqual(result["pip_index_url"], "")
@@ -167,7 +167,7 @@ class PipWizardSandboxTest(unittest.TestCase):
         # 交互显式选清华（管道输 1）：用户选择覆盖环境——清除自定义持久行并备份。
         before = self.seed_env_file("VOICE_IME_PIP_INDEX_URL=https://persisted.example/simple\nKEEP=1\n")
         self.env["VOICE_IME_PIP_INDEX_URL"] = "https://my.internal.mirror/simple"
-        ran = self.wizard(text="\n\n\n1\n" + "\n" * 4)
+        ran = self.wizard(text="\n\n\n1\n" + "\n" * 6)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(json.loads(self.result.read_text())["pip_index"], "tsinghua")
         applied = self.apply()
@@ -182,7 +182,7 @@ class PipWizardSandboxTest(unittest.TestCase):
 
     def test_custom_url_env_prints_note_and_numbered_tsinghua_wins(self):
         self.env["VOICE_IME_PIP_INDEX_URL"] = "https://mirrors.example.test/simple"
-        ran = self.wizard(text="\n\n\n1\n" + "\n" * 4)
+        ran = self.wizard(text="\n\n\n1\n" + "\n" * 6)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertIn("自定义包源 URL", ran.stderr)
         self.assertEqual(json.loads(self.result.read_text())["pip_index"], "tsinghua")
@@ -201,7 +201,7 @@ class PipWizardSandboxTest(unittest.TestCase):
     def test_apply_official_replaces_old_line_with_backup(self):
         before = self.seed_env_file(
             "VOICE_IME_RIME_LIBRARY=/keep/so\nVOICE_IME_PIP_INDEX_URL=https://custom.example/simple\n")
-        ran = self.wizard(text="\n\n\n2\n" + "\n" * 4)
+        ran = self.wizard(text="\n\n\n2\n" + "\n" * 6)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         applied = self.apply()
         self.assertEqual(applied.returncode, 0, applied.stderr)
@@ -218,7 +218,7 @@ class PipWizardSandboxTest(unittest.TestCase):
         self.assertEqual(backups[0].read_text(), before)
 
     def test_apply_official_creates_env_file_when_absent(self):
-        self.assertEqual(self.wizard(text="\n\n\n2\n" + "\n" * 4).returncode, 0)
+        self.assertEqual(self.wizard(text="\n\n\n2\n" + "\n" * 6).returncode, 0)
         applied = self.apply()
         self.assertEqual(applied.returncode, 0, applied.stderr)
         self.assertTrue(json.loads(applied.stdout)["pip_index_written"])
@@ -228,7 +228,7 @@ class PipWizardSandboxTest(unittest.TestCase):
     def test_apply_tsinghua_clears_line_but_keeps_others(self):
         # 已持久官方源后改选默认（管道输 1 显式选清华）：清掉持久行，其余行保留并备份。
         before = self.seed_env_file("# comment\nVOICE_IME_PIP_INDEX_URL=default\nKEEP=1\n")
-        ran = self.wizard(text="\n\n\n1\n" + "\n" * 4)
+        ran = self.wizard(text="\n\n\n1\n" + "\n" * 6)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(json.loads(self.result.read_text())["pip_index"], "tsinghua")
         applied = self.apply()
@@ -544,6 +544,8 @@ sys.exit(int(os.environ.get(keys[name], '0')))
                  ("语音热键（例如", b"3"),                    # 3=保持当前/默认
                  ("原文热键（例如", b"3"),
                  ("粘贴热键（例如", b"3"),
+                 ("现在配置/编辑 LLM", b"\r"),
+                 ("Qwen 显存不足时使用硅基流动云兜底", b"\r"),
                  ("词库与降噪资产", b"\r")]
         rc, stdout, decoration = self.run_setup_tty(steps, VOICE_IME_PIP_INDEX_URL=url)
         self.assertEqual(rc, 0, stdout + decoration)
@@ -562,6 +564,8 @@ sys.exit(int(os.environ.get(keys[name], '0')))
                  ("语音热键（例如", b"3"),
                  ("原文热键（例如", b"3"),
                  ("粘贴热键（例如", b"3"),
+                 ("现在配置/编辑 LLM", b"\r"),
+                 ("Qwen 显存不足时使用硅基流动云兜底", b"\r"),
                  ("词库与降噪资产", b"\r")]
         rc, stdout, decoration = self.run_setup_tty(steps, VOICE_IME_PIP_INDEX_URL=url)
         self.assertEqual(rc, 0, stdout + decoration)

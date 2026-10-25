@@ -42,7 +42,13 @@ pip 包源属向导题目而非 CLI 选项，当前值为三态：清华镜像�
 
 ### 向导交互细节
 
-安装时会交互询问语音方案、本地模型分档、语音/原文/粘贴热键、LLM 后处理和词库/降噪资产；**每题都有当前值或默认值，可以直接回车**。API Key 不进入向导结果或用户配置；选择 SiliconFlow 后，可在安装完成时隐藏输入密钥，仅传给切换子进程。
+安装时会交互询问语音方案、本地模型分档、语音/原文/粘贴热键、LLM 后处理和词库/降噪资产；**每题都有当前值或默认值，可以直接回车**。API Key 不进入向导结果或普通用户配置；选择 SiliconFlow 主后端仍沿用安装完成时隐藏输入密钥、仅传给切换子进程的旧语义。
+
+正常逐题交互安装新增两个主动选择：`llm_configure` 默认 false，由独立 `scripts/configure-llm-cloud.py` 读取地址/模型/输入输出预算与隐藏 key；已有配置的 `postprocess` bool 仍表达用户选择的开关（helper 后由应用器更新非秘密 enabled）；新配置 `postprocess=null` 采用 helper 的默认 enabled。详配本身保留已有 enabled，不等于开启；旧 bool/null 兼容。`qwen_cloud_fallback` 是可选 bool（缺省保持已有值），只映射 `asr.qwen3.cloud_fallback`，可选 `siliconflow_model` 映射 `asr.siliconflow.model`，不改变本地主渠道、不启用 SiliconFlow 主后端、不调用 switch-siliconflow。启用前明确提示 CUDA 显存不足将上传当次音频、可能计费，原文热键也不保证不上云。
+
+helper 只在实际确认且 dry-run 已退出后、apply/init 之前执行；LLM helper exit0 成功或安全跳过，非零（含130取消）立即停止。ASR `PYTHONPATH=src python3 -m ibus_voice_ime.asr.cloud_credentials siliconflow status` 只输出 status/source JSON，exit0 ready、1 missing、2 invalid；已有有效凭据不重复索要，否则 configure，随后再次 status 检查，无 ready 不启用。两个私有文件为用户 0600；shell 不接触具体参数或 key，不把秘密放 argv/日志。`--defaults` / `--yes` / `--non-interactive`、无TTY自动默认、prepare-only 与 reconfigure 不提供新详配/启用入口，不读写新秘密；独立 helper 指引保留。`--dry-run` 不调用 helper、不索要或使用 key、不写秘密文件或联网；保留旧向导读取已有 llm.json 的 JSON 合法性与 enabled 开关的只读预览。显式资产/方案 flags 跳整个向导语义不变。
+
+离线端到端回归位于 `tests/test_setup_cloud_ui.py`：控制 PTY 运行真实 remote/setup/wizard/applier，使用临时 file:// Git 远端及 A/B 协议 mock，校验调用顺序/密钥边界；不等于真实 helper/GPU/API 验收。
 
 本地 Qwen 方案还会询问「pip 包源（Python 依赖下载）」：清华镜像（默认，国内直连、无需代理，与既有行为一致）或官方 PyPI（绕开镜像直用 pypi.org，适配代理内容级劫持镜像的场景；通常需自配代理，选中时向导当场提示可配合 `--proxy http://127.0.0.1:7890` 或先 export 代理变量）。当前值取自进程环境的 `VOICE_IME_PIP_INDEX_URL`，未设置时回落 environment.d 持久行——同一旧登录会话内重跑向导不会丢官方源选择；取到自定义 URL 时它作为可见的第三种「当前值」呈现（如「当前：自定义 URL（回车保持）」，菜单追加「保持当前自定义 URL」为回车默认项），回车/`--defaults` 保持该 URL 原样用于本次安装，两项菜单（清华镜像/官方 PyPI）编号不变，显式改选才会覆盖它。
 
@@ -326,7 +332,7 @@ PYTHONPATH=src python3 -m ibus_voice_ime.config set llm.prompts.system '你是�
 PYTHONPATH=src python3 -m ibus_voice_ime.config set recording.max_seconds 120     # toggle 模式最长录音 2 分钟
 ```
 
-API Key 等密钥仍走环境变量 / BWS 运行时注入，不写入 config.json。老用户迁移：environment.d 里的渠道行仍生效但会压过 config.json——重跑 `./install.sh` 自动迁移；switch 脚本每次运行也会自动清理这些旧渠道行。**路径型渠道行（`VOICE_IME_QWEN_ASR_PYTHON`、`VOICE_IME_MIMO_ASR_*_PATH` 等）只在目标路径真实存在时保留**：指向已消失路径（旧克隆、删掉的 venv）的行是「重装也修不好」的根源——它随登录进入会话环境，优先级高于 config.json 与仓库默认，删目录、重装、在单个终端 `unset` 都清不掉。install.sh 现在写回前用 [env-sanitize.sh](scripts/env-sanitize.sh)（`--from-file` 模式，与运行期自愈同一套存在性语义）剔除这类行，并 `systemctl --user unset-environment` 同步清 systemd 用户环境；[doctor](scripts/doctor.sh) 的 environment.d 检查会列出具体行、判定哪些是陈旧路径型行，并在 Qwen 解释器/模型 FAIL 下点名生效值来自哪一层（环境变量 vs config.json）及对应修复命令，不再只给一句「运行 ./install.sh」。
+API Key 等密钥优先环境变量 / BWS 运行时注入，不写入普通 config.json；SiliconFlow 安全 helper 另支持用户私有 0600 asr-secrets.json（VOICE_IME_ASR_SECRETS_CONFIG 覆盖），不属于普通配置。老用户迁移：environment.d 里的渠道行仍生效但会压过 config.json——重跑 `./install.sh` 自动迁移；switch 脚本每次运行也会自动清理这些旧渠道行。**路径型渠道行（`VOICE_IME_QWEN_ASR_PYTHON`、`VOICE_IME_MIMO_ASR_*_PATH` 等）只在目标路径真实存在时保留**：指向已消失路径（旧克隆、删掉的 venv）的行是「重装也修不好」的根源——它随登录进入会话环境，优先级高于 config.json 与仓库默认，删目录、重装、在单个终端 `unset` 都清不掉。install.sh 现在写回前用 [env-sanitize.sh](scripts/env-sanitize.sh)（`--from-file` 模式，与运行期自愈同一套存在性语义）剔除这类行，并 `systemctl --user unset-environment` 同步清 systemd 用户环境；[doctor](scripts/doctor.sh) 的 environment.d 检查会列出具体行、判定哪些是陈旧路径型行，并在 Qwen 解释器/模型 FAIL 下点名生效值来自哪一层（环境变量 vs config.json）及对应修复命令，不再只给一句「运行 ./install.sh」。
 
 ### VAD / 静音自动停止（fixed 模式可选）
 
@@ -394,7 +400,7 @@ export VOICE_IME_CHINESE_SCRIPT=traditional # 可选：简体转繁体
 STT 之后的文本润色（补标点、**整理成规范 Markdown**、去口水词、修错字）可交给任意**云端大模型**，只要它提供 OpenAI 兼容的 `chat/completions` 接口。这是**唯一受支持的开启方式**：一个用户自有的 JSON 配置文件，填三样东西——网址、API Key、模型 ID。
 
 ```bash
-./scripts/setup-llm-cloud.sh        # 交互式生成配置，可选当场连通性测试
+python3 scripts/configure-llm-cloud.py  # 隐藏密钥，原子配置连接/模型/输入输出预算，不联网
 ```
 
 生成的配置文件在 `~/.config/ibus-voice-ime/llm.json`（权限 0600，字段模板见 `examples/llm-cloud.json.example`）：
@@ -415,6 +421,7 @@ STT 之后的文本润色（补标点、**整理成规范 Markdown**、去口水
 
 设计约定（最简方案换最大可靠性）：
 
+- **输入输出预算**：私有 LLM JSON 的 `max_input_tokens` 为可选正整数，按 UTF-8 + 消息开销保守估计全 messages（非精确分词、非总窗口）；超限跳过整理保留完整原文，不设保持旧行为。`max_tokens` 为输出 token 上限 [16,8192]，任何模型 `finish_reason=length` 都保留完整原文，不提交截断文本。
 - **短句不整理**：默认 `min_chars: 50`——不足 50 字的听写直接提交规则清理结果，不为几个字付云端延迟和费用。`Ctrl+Alt+B` 触发的听写则**完全跳过** LLM 后处理，与长度无关。
 - **Markdown 输出（面向 AI 消费）**：整理结果默认是规范 Markdown，且**任务/指令类听写会整理成智能体任务简报**——`## 目标` / `## 背景` / `## 任务`（编号步骤）/ `## 约束` / `## 验收`，只为听写中实际存在的部分生成小节；叙述/讨论类内容按主题分节或保持自然段落，不强行套简报；命令/路径/代码用行内代码或代码块。文字内容本身不改，尤其**不会自作主张追加用户没说过的要求**（标题和目标只能来自原文关键词）。提示词在 `src/ibus_voice_ime/text/llm_postprocess.py`（`SYSTEM_PROMPT` / `MODE_INSTRUCTIONS` / `_build_messages`），可按需手工调整，改完重启引擎生效。
 - **不做模型列表查询**：不会请求 `/models` 帮你挑模型。`model` 必须填与服务商**完全一致**的 ID；填错的后果是第一次调用返回明确的 HTTP 404/400 错误（错误信息会提示检查 `base_url` 是否以 `/v1` 结尾、model ID 是否正确），而不是静默选错模型。

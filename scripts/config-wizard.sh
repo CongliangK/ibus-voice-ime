@@ -2,7 +2,7 @@
 # 安装/重配置向导：只生成结果文件；用户配置由 apply-wizard-config.py 应用。
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEFAULTS=0 RECONFIGURE=0 VOICE_OVERRIDE=""
+DEFAULTS=0 RECONFIGURE=0 NO_SECRET_CONFIG=0 VOICE_OVERRIDE=""
 RIME_OVERRIDE="" ZHWIKI_OVERRIDE="" MOEGIRL_OVERRIDE="" DENOISE_OVERRIDE=""
 usage() {
   printf '%s\n' '用法：scripts/config-wizard.sh [--defaults] [--reconfigure]' \
@@ -17,7 +17,8 @@ usage() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --defaults) DEFAULTS=1 ;;
-    --reconfigure) RECONFIGURE=1 ;;
+    --reconfigure) RECONFIGURE=1; NO_SECRET_CONFIG=1 ;;
+    --no-secret-config) NO_SECRET_CONFIG=1 ;;
     --voice-plan)
       shift; VOICE_OVERRIDE="${1:-}"
       case "$VOICE_OVERRIDE" in local-qwen|siliconflow|mimo-cloud|volc|keyboard-only) ;; *) echo '错误：语音方案不合法' >&2; exit 2 ;; esac ;;
@@ -53,15 +54,18 @@ v = json.loads(sys.argv[1])
 for value in (v['voice_plan'], v['qwen_model'], v['hotkeys']['voice'],
               v['hotkeys']['raw'], v['hotkeys']['paste'],
               'null' if v['postprocess'] is None else ('y' if v['postprocess'] else 'n'),
-              v.get('pip_index', 'tsinghua'), v.get('pip_index_url', '')):
+              v.get('pip_index', 'tsinghua'), v.get('pip_index_url', ''),
+              'y' if v['qwen_cloud_fallback'] else 'n', v['siliconflow_model']):
     print(value)
 PY
 )
-[[ ${#VALUES[@]} -eq 8 ]] || { echo '错误：无法读取向导默认配置' >&2; exit 1; }
+[[ ${#VALUES[@]} -eq 10 ]] || { echo '错误：无法读取向导默认配置' >&2; exit 1; }
 VOICE_PLAN="${VALUES[0]}" QWEN_MODEL="${VALUES[1]}"
 QWEN_DOWNLOAD="$QWEN_MODEL"
 VOICE_HOTKEY="${VALUES[2]}" RAW_HOTKEY="${VALUES[3]}" PASTE_HOTKEY="${VALUES[4]}"
 POSTPROCESS="${VALUES[5]}"
+LLM_CONFIGURE=n QWEN_CLOUD_FALLBACK="${VALUES[8]}" SILICONFLOW_MODEL="${VALUES[9]}"
+FALLBACK_ANSWERED=0
 # pip 包源当前值三态：official=官方 PyPI（哨兵 VOICE_IME_PIP_INDEX_URL=default），
 # tsinghua=清华镜像（默认，未设置任何覆盖），custom=用户显式设置的自定义 URL
 # （进程环境优先、environment.d 持久行兜底；pip_index_url 为 custom 态展示用原始值）。
@@ -205,6 +209,25 @@ if [[ "$POSTPROCESS" == null ]]; then
 else
   ask_choice '启用 LLM 后处理？y/n' "$POSTPROCESS" y n; POSTPROCESS="$ANSWER"
 fi
+# 详细连接/预算与凭据由独立 helper 在执行确认后读取；结果只带选择。
+if [[ "$NO_SECRET_CONFIG" -eq 0 && "$DEFAULTS" -eq 0 ]]; then
+  ask_choice '现在配置/编辑 LLM 连接与输入输出 token 预算？（API Key 隐藏输入；文本会送服务商，可能计费）' n n y
+  LLM_CONFIGURE="$ANSWER"
+  if [[ "$VOICE_PLAN" == local-qwen ]]; then
+    printf '注意：启用 Qwen 云兜底后，CUDA 显存不足时会将当次音频上传硅基流动，可能计费；仅当次兜底，不切换本地主渠道。原文热键仅跳过 LLM，也可能上传音频。\n' >&2
+    ask_choice 'Qwen 显存不足时使用硅基流动云兜底？' "$QWEN_CLOUD_FALLBACK" n y
+    QWEN_CLOUD_FALLBACK="$ANSWER"; FALLBACK_ANSWERED=1
+    if [[ "$QWEN_CLOUD_FALLBACK" == y ]]; then
+      printf '硅基流动 ASR 模型 [当前/默认：%s]（回车保持）：' "$SILICONFLOW_MODEL" >&2
+      if ! IFS= read -r model_reply; then
+        echo '输入已结束，向导取消。' >&2; exit 1
+      fi
+      [[ -z "$model_reply" ]] || SILICONFLOW_MODEL="$model_reply"
+    fi
+  fi
+else
+  printf '保持已有云配置；本模式不新增密钥交互。独立详配：python3 scripts/configure-llm-cloud.py；PYTHONPATH=src python3 -m ibus_voice_ime.asr.cloud_credentials siliconflow configure\n' >&2
+fi
 if [[ "$RECONFIGURE" -eq 0 ]]; then
   ASSET_KEYS=() ASSET_LABELS=() ASSET_CHECKED=()
   for asset in RIME ZHWIKI MOEGIRL DENOISE; do
@@ -256,10 +279,10 @@ if [[ -z "${VOICE_IME_WIZARD_RESULT:-}" ]]; then
 fi
 RESULT_OUTPUT="$("$PYTHON" - "$ROOT_DIR" "${VOICE_IME_WIZARD_RESULT:-$GENERATED_RESULT}" "$VOICE_PLAN" "$QWEN_DOWNLOAD" "$QWEN_MODEL" \
   "$VOICE_HOTKEY" "$RAW_HOTKEY" "$PASTE_HOTKEY" "$POSTPROCESS" \
-  "$RIME" "$ZHWIKI" "$MOEGIRL" "$DENOISE" "$RECONFIGURE" "$PIP_INDEX" "$PIP_INDEX_URL" <<'PY'
+  "$RIME" "$ZHWIKI" "$MOEGIRL" "$DENOISE" "$RECONFIGURE" "$PIP_INDEX" "$PIP_INDEX_URL" "$LLM_CONFIGURE" "$QWEN_CLOUD_FALLBACK" "$FALLBACK_ANSWERED" "$SILICONFLOW_MODEL" <<'PY'
 import json, os, sys, tempfile
 from pathlib import Path
-root, path, plan, download, model, voice, raw, paste, postprocess, rime, zhwiki, moegirl, denoise, reconfigure, pip_index, pip_index_url = sys.argv[1:]
+root, path, plan, download, model, voice, raw, paste, postprocess, rime, zhwiki, moegirl, denoise, reconfigure, pip_index, pip_index_url, llm_configure, fallback, fallback_answered, siliconflow_model = sys.argv[1:]
 sys.path.insert(0, str(Path(root) / 'src'))
 from ibus_voice_ime import config
 result = {
@@ -267,6 +290,7 @@ result = {
     'qwen_sizes': ['0.6B', '1.7B'] if download == 'both' else [download[:-1] + 'B'],
     'qwen_model': model,
     'hotkeys': {'voice': voice, 'raw': raw, 'paste': paste},
+    'llm_configure': llm_configure == 'y',
     'postprocess': None if postprocess == 'null' else postprocess == 'y',
     'assets': {'rime_ice': rime == 'y', 'zhwiki': zhwiki == 'y', 'moegirl': moegirl == 'y', 'denoise': denoise == 'y'},
     'reconfigure': reconfigure == '1',
@@ -279,6 +303,10 @@ result = {
 if plan == 'local-qwen':
     result['pip_index'] = pip_index
     result['pip_index_url'] = pip_index_url if pip_index == 'custom' else ''
+if fallback_answered == '1' and (fallback == 'y' or bool(config.get('asr.qwen3.cloud_fallback', default=False))):
+    result['qwen_cloud_fallback'] = fallback == 'y'
+    if fallback == 'y':
+        result['siliconflow_model'] = siliconflow_model
 if path:
     target = Path(path).expanduser().absolute()
     config_path = config.user_config_path()

@@ -233,6 +233,9 @@ def wizard_defaults() -> dict:
             "paste": config.get("recording.clipboard_hotkeys") or config.get("recording.clipboard_hotkey") or "Ctrl+Alt+P",
         },
         "postprocess": llm.get("enabled", True) if llm is not None else None,
+        "llm_configure": False,
+        "qwen_cloud_fallback": bool(config.get("asr.qwen3.cloud_fallback", default=False)),
+        "siliconflow_model": config.get("asr.siliconflow.model") or "FunAudioLLM/SenseVoiceSmall",
         "assets": dict.fromkeys(("rime_ice", "zhwiki", "moegirl", "denoise"), True),
         "pip_index": pip_index,
     }
@@ -271,6 +274,16 @@ def make_updates(result: dict) -> dict:
         updates[path] = normalize_hotkey(hotkeys.get(name))
     if "postprocess" not in result or (result["postprocess"] is not None and type(result["postprocess"]) is not bool):
         raise ValueError("postprocess 字段非法，后处理开关必须为布尔值或 null")
+    for name in ("llm_configure", "qwen_cloud_fallback"):
+        if name in result and type(result[name]) is not bool:
+            raise ValueError(f"{name} 字段非法，必须为布尔值")
+    if "qwen_cloud_fallback" in result:
+        updates["asr.qwen3.cloud_fallback"] = result["qwen_cloud_fallback"]
+    if "siliconflow_model" in result:
+        model = result["siliconflow_model"]
+        if type(model) is not str or not model.strip() or len(model) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in model):
+            raise ValueError("siliconflow_model 字段非法，必须为非空模型名")
+        updates["asr.siliconflow.model"] = model.strip()
     return updates
 
 
@@ -332,7 +345,7 @@ def apply(result: dict) -> dict:
     print(f"配置已稀疏合并：{path}", file=sys.stderr)
     if backup:
         print(f"原配置备份：{backup}", file=sys.stderr)
-    llm_summary = "未配置云端 LLM" if result["postprocess"] is None else ("开" if result["postprocess"] else "关")
+    llm_summary = "保持云端 LLM（如选择详配则由独立 helper 管理）" if result["postprocess"] is None else ("开" if result["postprocess"] else "关")
     pip_summary = {"tsinghua": "清华镜像（默认）", "official": "官方 PyPI（pypi.org）",
                    "custom": "自定义 URL（保持当前值，向导不代管）"}.get(result.get("pip_index"))
     print(f"生效摘要：语音方案 {result['voice_plan']}；Qwen {result['qwen_model']}；云端 LLM 后处理 {llm_summary}"
