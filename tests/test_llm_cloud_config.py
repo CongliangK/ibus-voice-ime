@@ -208,7 +208,7 @@ class EndpointResolutionTest(_ConfigFileTest):
         captured = {}
 
         def fake_chat(messages, *, base_url, model, timeout, temperature, max_tokens,
-                      api_key="", extra_body=None):
+                      api_key="", extra_body=None, max_input_tokens=None):
             captured.update(base_url=base_url, model=model, timeout=timeout,
                             temperature=temperature, max_tokens=max_tokens, api_key=api_key,
                             extra_body=extra_body)

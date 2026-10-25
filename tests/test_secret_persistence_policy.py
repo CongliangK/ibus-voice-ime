@@ -24,11 +24,14 @@ class SecretPersistencePolicyTest(unittest.TestCase):
         self.assertIn("llm.json", gitignore)
 
     def test_llm_cloud_setup_script_writes_user_config_only(self) -> None:
-        script = Path("scripts/setup-llm-cloud.sh").read_text(encoding="utf-8")
-        # The generated config lives in the user's XDG config dir (0600),
-        # never inside the repository or environment.d.
-        self.assertNotIn("environment.d", script)
-        self.assertIn("0o600", script)
+        wrapper = Path("scripts/setup-llm-cloud.sh").read_text(encoding="utf-8")
+        helper = Path("scripts/configure-llm-cloud.py").read_text(encoding="utf-8")
+        # The wrapper delegates to the one private writer; detailed creation,
+        # permissions, argv and rollback behavior is exercised by helper tests.
+        self.assertIn('exec python3 "$ROOT_DIR/scripts/configure-llm-cloud.py"', wrapper)
+        self.assertNotIn("environment.d", wrapper + helper)
+        self.assertIn("llm_cloud_config.config_path()", helper)
+        self.assertIn("os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600", helper)
 
     def test_mimo_cloud_switch_does_not_persist_raw_api_key(self) -> None:
         script = Path("scripts/switch-mimo-cloud-asr.sh").read_text(encoding="utf-8")

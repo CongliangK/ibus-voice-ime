@@ -21,8 +21,9 @@ import re
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 from ibus_voice_ime import config
 from ibus_voice_ime.memory import voice_terms
@@ -143,14 +144,16 @@ def _resolve_base_url() -> str:
     return configured or DEFAULT_BASE_URL
 
 
-class _Endpoint(NamedTuple):
+@dataclass(frozen=True)
+class _Endpoint:
     base_url: str
     model: str
-    api_key: str
+    api_key: str = field(repr=False)
     timeout: float
     temperature: float
     max_tokens: int
-    extra_body: dict = {}
+    extra_body: dict = field(default_factory=dict)
+    max_input_tokens: int | None = None
 
 
 def _active_endpoint(mode: str) -> _Endpoint:
@@ -171,6 +174,7 @@ def _active_endpoint(mode: str) -> _Endpoint:
             temperature=cloud.temperature,
             max_tokens=cloud.max_tokens,
             extra_body=cloud.extra_body,
+            max_input_tokens=cloud.max_input_tokens,
         )
     temperature = _env_float("VOICE_IME_LLM_TEMPERATURE", 0.25 if _aggressive_enabled(mode) else 0.1)
     return _Endpoint(
@@ -256,9 +260,22 @@ def _extract_content(response: dict[str, Any]) -> str:
     return text.strip() if isinstance(text, str) else ""
 
 
+class InputBudgetExceeded(RuntimeError):
+    """Local-only skip, never include dictation text in diagnostics/logs."""
+
+
+def _check_input_budget(messages: list[dict[str, str]], max_input_tokens: int | None) -> None:
+    # UTF-8 byte count is deliberately conservative, not model tokenization.
+    estimate = sum(len(message["content"].encode("utf-8")) + 16 for message in messages) + 32
+    if max_input_tokens is not None and estimate > max_input_tokens:
+        raise InputBudgetExceeded(
+            f"LLM 输入token保守估算预算超限（非精确模型分词）：{estimate}>{max_input_tokens}；保留完整原文"
+        )
+
+
 def _chat_completion(messages: list[dict[str, str]], *, base_url: str, model: str, timeout: float,
                      temperature: float, max_tokens: int, api_key: str = "",
-                     extra_body: dict | None = None) -> str:
+                     extra_body: dict | None = None, max_input_tokens: int | None = None) -> str:
     api_key = api_key or os.environ.get("VOICE_IME_LLM_API_KEY", "local")
     payload = {
         "model": model,
@@ -269,8 +286,11 @@ def _chat_completion(messages: list[dict[str, str]], *, base_url: str, model: st
     }
     if extra_body:
         # 服务商特有参数（如 GLM 关思考 {"thinking": {"type": "disabled"}}）。
-        # 来自用户自己的 JSON 配置，允许覆盖默认字段。
-        payload.update(extra_body)
+        # Protect transcript/output limits even for legacy configs without a budget.
+        # Other provider-specific defaults/overrides remain backward compatible.
+        payload.update({key: value for key, value in extra_body.items()
+                        if key not in {"messages", "max_tokens", "max_input_tokens", "stream"}})
+    _check_input_budget(payload["messages"], max_input_tokens)
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -281,7 +301,12 @@ def _chat_completion(messages: list[dict[str, str]], *, base_url: str, model: st
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - user-configured local/API endpoint
             body = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        # Providers/proxies can echo Authorization in their error body. Redact
+        # before truncation so even a key straddling the cutoff cannot leak.
+        detail = exc.read().decode("utf-8", errors="replace")
+        if api_key:
+            detail = detail.replace(api_key, "[REDACTED]")
+        detail = detail[:500]
         hint = ""
         if exc.code in (400, 404):
             hint = "；请检查 base_url 是否为 OpenAI 兼容根地址（通常以 /v1 结尾）、model 是否为完全正确的模型 ID（本工具不做模型列表查询，ID 必须与服务商完全一致）"
@@ -295,16 +320,13 @@ def _chat_completion(messages: list[dict[str, str]], *, base_url: str, model: st
         raise RuntimeError(f"LLM 连接失败：{reason}；请检查 base_url、网络与 timeout 配置") from exc
 
     result = json.loads(body)
+    choices = result.get("choices") or []
+    if any(isinstance(choice, dict) and choice.get("finish_reason") == "length" for choice in choices):
+        raise RuntimeError("LLM 输出不完整（finish_reason=length）；请检查 max_tokens 或在 extra_body 里关闭思考；保留完整原文")
     content = _extract_content(result)
     if not content:
-        finish = ""
-        choices = result.get("choices") or []
-        if choices and isinstance(choices[0], dict):
-            finish = str(choices[0].get("finish_reason") or "")
-        hint = ""
-        if finish == "length":
-            hint = "；多为思考型模型耗尽 max_tokens：调大 max_tokens，或在配置 extra_body 里关闭思考（如 {\"thinking\": {\"type\": \"disabled\"}}）"
-        raise RuntimeError(f"LLM 返回空结果（finish_reason={finish or '未知'}）{hint}")
+        finish = str(choices[0].get("finish_reason") or "") if choices and isinstance(choices[0], dict) else ""
+        raise RuntimeError(f"LLM 返回空结果（finish_reason={finish or '未知'}）")
     return content.strip()
 
 
@@ -359,7 +381,8 @@ def _dedupe(items: list[str]) -> list[str]:
 
 def generate_candidates(raw_text: str, *, mode: str, base_url: str, model: str,
                         timeout: float, temperature: float, max_tokens: int,
-                        api_key: str = "", extra_body: dict | None = None) -> list[str]:
+                        api_key: str = "", extra_body: dict | None = None,
+                        max_input_tokens: int | None = None) -> list[str]:
     count = max(1, min(_env_int("VOICE_IME_LLM_CANDIDATES", 3), 5))
     if count <= 1:
         content = _chat_completion(
@@ -371,6 +394,7 @@ def generate_candidates(raw_text: str, *, mode: str, base_url: str, model: str,
             max_tokens=max_tokens,
             api_key=api_key,
             extra_body=extra_body,
+            max_input_tokens=max_input_tokens,
         )
         return [_strip_wrappers(content)]
 
@@ -383,6 +407,7 @@ def generate_candidates(raw_text: str, *, mode: str, base_url: str, model: str,
         max_tokens=max_tokens,
         api_key=api_key,
         extra_body=extra_body,
+        max_input_tokens=max_input_tokens,
     )
     candidates = _parse_candidate_array(content)
     if not candidates:
@@ -670,7 +695,7 @@ def _log(raw_text: str, final_text: str, error: str | None = None,
         pass
 
 
-def refine(raw_text: str, *, mode: str | None = None) -> str:
+def _refine(raw_text: str, *, mode: str | None = None) -> str:
     """Return LLM-refined text, or raw_text when disabled/skipped.
 
     Raises on transport/API/runtime errors so the caller can decide whether to
@@ -703,6 +728,7 @@ def refine(raw_text: str, *, mode: str | None = None) -> str:
             max_tokens=ep.max_tokens,
             api_key=ep.api_key,
             extra_body=ep.extra_body,
+            max_input_tokens=ep.max_input_tokens,
         )
         final_text = _strip_wrappers(final_text)
         _log(raw_text, final_text)
@@ -719,6 +745,7 @@ def refine(raw_text: str, *, mode: str | None = None) -> str:
             max_tokens=ep.max_tokens,
             api_key=ep.api_key,
             extra_body=ep.extra_body,
+            max_input_tokens=ep.max_input_tokens,
         )
         final_text, scored = rerank(raw_text, generated, mode=mode)
         final_text = final_text.strip()
@@ -726,6 +753,14 @@ def refine(raw_text: str, *, mode: str | None = None) -> str:
         return final_text
 
     return raw_text
+
+
+def refine(raw_text: str, *, mode: str | None = None) -> str:
+    """Refine or safely skip; an input budget never truncates or logs dictation."""
+    try:
+        return _refine(raw_text, mode=mode)
+    except InputBudgetExceeded:
+        return raw_text
 
 
 def refine_with_fallback(raw_text: str, *, mode: str | None = None) -> str:

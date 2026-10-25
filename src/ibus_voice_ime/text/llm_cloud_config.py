@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_TIMEOUT = 15.0
@@ -55,7 +55,7 @@ class CloudConfig:
 
     enabled: bool
     base_url: str
-    api_key: str
+    api_key: str = field(repr=False)
     model: str
     timeout: float
     temperature: float
@@ -63,6 +63,8 @@ class CloudConfig:
     min_chars: int
     extra_body: dict
     source: Path
+    # Local-only conservative input estimate; absent means legacy unlimited input.
+    max_input_tokens: int | None = None
 
 
 def config_path() -> Path:
@@ -150,6 +152,19 @@ def _validate(data: dict, problems: list[str]) -> dict:
             problems.append(f"max_tokens 超出合理范围 [16, 8192]，当前：{max_tokens}")
     out["max_tokens"] = max_tokens
 
+    max_input_tokens = data.get("max_input_tokens")
+    if "max_input_tokens" in data:
+        # Unlike legacy coercions, do not silently truncate floats or accept bools.
+        if isinstance(max_input_tokens, str) and max_input_tokens.strip().isascii() and max_input_tokens.strip().isdigit():
+            try:
+                max_input_tokens = int(max_input_tokens)
+            except ValueError:  # Python's integer-string safety limit.
+                max_input_tokens = None
+        if type(max_input_tokens) is not int or max_input_tokens <= 0:
+            problems.append("max_input_tokens 需为正整数（输入token保守估算预算，非精确模型分词）；不设限制请省略此字段")
+            max_input_tokens = None
+    out["max_input_tokens"] = max_input_tokens
+
     min_chars = data.get("min_chars", DEFAULT_MIN_CHARS)
     try:
         min_chars = int(min_chars)
@@ -208,6 +223,7 @@ def load_report() -> tuple[CloudConfig | None, list[str]]:
             min_chars=values["min_chars"],
             extra_body=values["extra_body"],
             source=path,
+            max_input_tokens=values["max_input_tokens"],
         ),
         [],
     )
