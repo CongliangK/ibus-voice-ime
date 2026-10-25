@@ -95,6 +95,27 @@ class CloudConfigLoadingTest(_ConfigFileTest):
         self.assertEqual(config.max_tokens, llm_cloud_config.DEFAULT_MAX_TOKENS)
         self.assertEqual(config.min_chars, llm_cloud_config.DEFAULT_MIN_CHARS)
 
+    def test_output_budget_boundaries_and_large_decimal_strings_preserved(self) -> None:
+        for value in (16, 8192, 8193, 50000, 65536, "50000", " 50000 "):
+            with self.subTest(value=value):
+                self.write_config(dict(VALID_CONFIG, max_tokens=value, max_input_tokens=50000))
+                with self.patch_env():
+                    cloud, problems = llm_cloud_config.load_report()
+                self.assertEqual(problems, [])
+                self.assertIsNotNone(cloud)
+                self.assertEqual(cloud.max_tokens, int(value))
+                self.assertEqual(cloud.max_input_tokens, 50000)
+
+    def test_invalid_output_budgets_rejected_without_float_truncation_or_clamping(self) -> None:
+        for value in (None, 0, 15, 65537, -1, True, False, 50000.5, 50000.0,
+                      "50000.0", "1e4", "", "５００００", "9" * 5000, {}, []):
+            with self.subTest(value=repr(value)[:80]):
+                self.write_config(dict(VALID_CONFIG, max_tokens=value))
+                with self.patch_env():
+                    cloud, problems = llm_cloud_config.load_report()
+                self.assertIsNone(cloud)
+                self.assertTrue(any("max_tokens" in problem for problem in problems))
+
     def test_min_chars_validation(self) -> None:
         data = dict(VALID_CONFIG, min_chars=10)
         self.write_config(data)

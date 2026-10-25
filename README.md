@@ -99,7 +99,7 @@ VOICE_IME_SILICONFLOW_API_KEY='sk-xxx' ./scripts/switch-siliconflow-asr.sh   # �
 python3 scripts/configure-llm-cloud.py    # 隐藏输入密钥，配置地址/模型/输入输出预算
 ```
 
-短句默认不整理（`min_chars: 50`）。可选 `max_input_tokens` 是全 messages 的保守输入估算预算（不是模型精确分词或总窗口）；超限跳过整理，保留完整原文。`max_tokens` 为输出 token 上限（16–8192），任何模型报告 length 截断同样保留完整原文；LLM 失败也回退原文。设计细节见 [AGENTS.md](AGENTS.md)。
+短句默认不整理（`min_chars: 50`）。可选 `max_input_tokens` 是全 messages 的保守输入估算预算（不是模型精确分词或总窗口）；超限跳过整理，保留完整原文。`max_tokens` 为输出 token 上限（16–65536，默认仍为1024；显式50000原样发送，不静默缩小）。65536仅为防误配/失控输出费用的本地上界，不保证服务商或模型支持，需自行核实其输出/总窗口限制。任何模型报告 length 截断同样保留完整原文；LLM 失败也回退原文。设计细节见 [AGENTS.md](AGENTS.md)。
 
 ### 常用配置
 

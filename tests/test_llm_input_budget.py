@@ -106,16 +106,16 @@ class LlmInputBudgetTest(unittest.TestCase):
             self.log.assert_not_called()
 
     def test_extra_body_cannot_replace_transcript_output_limit_or_leak_budget(self):
-        for budget in (None, 999999):
+        for budget, output_limit in ((None, 512), (999999, 512), (50000, 50000)):
             options = {} if budget is None else {"max_input_tokens": budget}
-            self.seed(max_tokens=512, extra_body={"messages": [{"role": "user", "content": "bypass"}],
+            self.seed(max_tokens=output_limit, extra_body={"messages": [{"role": "user", "content": "bypass"}],
                       "max_tokens": 999999, "max_input_tokens": 123, "stream": True,
                       "thinking": {"type": "disabled"}, "temperature": 0.3}, **options)
             with mock.patch("urllib.request.urlopen", return_value=Response()) as send:
                 self.assertEqual(llm.refine(TEXT), "完整结果")
             payload = json.loads(send.call_args.args[0].data)
             self.assertIn(TEXT, payload["messages"][-1]["content"])
-            self.assertEqual(payload["max_tokens"], 512)
+            self.assertEqual(payload["max_tokens"], output_limit)
             self.assertFalse(payload["stream"])
             self.assertNotIn("max_input_tokens", payload)
             self.assertEqual(payload["thinking"], {"type": "disabled"})
@@ -129,7 +129,7 @@ class LlmInputBudgetTest(unittest.TestCase):
         self.log.assert_not_called()
 
     def test_any_length_finish_discards_partial_content_and_returns_complete_input(self):
-        self.seed()
+        self.seed(max_tokens=50000, max_input_tokens=50000)
         for content in ("", "部分输出", [{"type": "text", "text": "部分输出"}]):
             for index in (0, 1):
                 choices = [{"message": {"content": "看似完整"}, "finish_reason": "stop"},
@@ -152,7 +152,7 @@ class LlmInputBudgetTest(unittest.TestCase):
         self.log.assert_not_called()
 
     def test_raw_hotkey_never_builds_messages_or_calls_network_even_with_budget(self):
-        self.seed(max_input_tokens=999999)
+        self.seed(max_input_tokens=50000, max_tokens=50000)
         with mock.patch.object(llm, "_build_messages", side_effect=AssertionError("raw bypass")), \
              mock.patch("urllib.request.urlopen") as send:
             self.assertIn("末尾验收标记", voice.postprocess(TEXT, skip_llm=True))

@@ -192,7 +192,7 @@ def main(argv=None) -> int:
             for name, label in (("base_url", "base_url（OpenAI兼容根地址，通常以 /v1 结尾）"),
                                 ("model", "model（服务商精确模型 ID）"),
                                 ("max_input_tokens", "max_input_tokens 输入token保守估算预算（非精确模型分词；省略=不限制，输入 - 清除）"),
-                                ("max_tokens", "max_tokens 输出token上限 [16,8192]，新配置默认1024")):
+                                ("max_tokens", f"max_tokens 输出token上限 [{llm_cloud_config.MIN_MAX_TOKENS},{llm_cloud_config.MAX_MAX_TOKENS}]，新配置默认1024；本地防误配上界，非服务商支持承诺")):
                 value = _ask(tty, label, present=name in data)
                 if not value:
                     continue
@@ -202,7 +202,7 @@ def main(argv=None) -> int:
                     else:
                         data[name] = _integer(value, name, 1)
                 elif name == "max_tokens":
-                    data[name] = _integer(value, name, 16, 8192)
+                    data[name] = _integer(value, name, llm_cloud_config.MIN_MAX_TOKENS, llm_cloud_config.MAX_MAX_TOKENS)
                 else:
                     data[name] = value
             with warnings.catch_warnings():
