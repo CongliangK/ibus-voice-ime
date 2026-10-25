@@ -6,6 +6,7 @@
   "timeout": 15,
   "temperature": 0.1,
   "max_tokens": 1024,
+  "max_input_tokens": 16384,
   "min_chars": 50,
   "extra_body": {}
 }

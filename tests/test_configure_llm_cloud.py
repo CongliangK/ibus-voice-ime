@@ -1,0 +1,260 @@
+"""Offline helper contract, private atomic storage, and real controlling-TTY IO."""
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import select
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = ROOT / "scripts/configure-llm-cloud.py"
+spec = importlib.util.spec_from_file_location("configure_llm_cloud", HELPER)
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+VALID = {"base_url": "https://provider.test/v1", "model": "model-x", "api_key": "fake-private-key"}
+
+
+class ConfigureLlmCloudTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="llm-helper-")
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.path = self.home / "config/ibus-voice-ime/llm.json"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("VOICE_IME_")}
+        env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "config"),
+                   VOICE_IME_LLM_CONFIG=str(self.path), PYTHONDONTWRITEBYTECODE="1")
+        self.env = env
+        self.patch = mock.patch.dict(os.environ, env, clear=True)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def seed(self, data=VALID, mode=0o600):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        self.path.chmod(mode)
+
+    def run_main(self, lines="\n\n\n\n", key="", argv=()):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch("builtins.open", return_value=io.StringIO(lines)), \
+             mock.patch.object(helper.getpass, "getpass", return_value=key), \
+             mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr), \
+             mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")):
+            code = helper.main(list(argv))
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertNotIn(VALID["api_key"], stderr.getvalue())
+        return code, stderr.getvalue()
+
+    def test_skip_flags_before_tty_config_or_directory_access(self):
+        for args in (("--dry-run",), ("--non-interactive",), ("--dry-run", "--non-interactive")):
+            with mock.patch("builtins.open", side_effect=AssertionError("no TTY")), \
+                 mock.patch.object(helper.llm_cloud_config, "config_path", side_effect=AssertionError("no config")), \
+                 mock.patch.object(helper.getpass, "getpass", side_effect=AssertionError("no secret")), \
+                 mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(helper.main(args), 0)
+        self.assertFalse(self.path.parent.exists())
+
+    def test_no_tty_is_fast_exit_two_and_never_reads_config(self):
+        with mock.patch("builtins.open", side_effect=OSError), \
+             mock.patch.object(helper.llm_cloud_config, "config_path", side_effect=AssertionError), \
+             mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(helper.main([]), 2)
+        self.assertFalse(self.path.parent.exists())
+
+    def test_new_config_empty_key_fails_without_creating_directories(self):
+        code, error = self.run_main("https://provider.test/v1\nmodel-x\n4096\n512\n")
+        self.assertEqual(code, 1)
+        self.assertIn("未提供 API Key", error)
+        self.assertFalse(self.path.parent.exists())
+
+    def test_new_config_and_optional_budget(self):
+        code, _ = self.run_main("https://provider.test/v1\nmodel-x\n4096\n512\n", VALID["api_key"])
+        self.assertEqual(code, 0)
+        data = json.loads(self.path.read_text())
+        self.assertEqual(data["max_input_tokens"], 4096)
+        self.assertEqual(data["max_tokens"], 512)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
+
+    def test_empty_answers_preserve_custom_fields_and_disabled_state(self):
+        data = dict(VALID, enabled=False, timeout=33, max_tokens=888, max_input_tokens=9000,
+                    extra_body={"thinking": {"type": "disabled"}}, prompts={"system": "自定义"}, future=[1, 2])
+        self.seed(data)
+        self.assertEqual(self.run_main()[0], 0)
+        self.assertEqual(json.loads(self.path.read_text()), data)
+
+    def test_clear_budget_and_keep_stricter_mode(self):
+        self.seed(dict(VALID, max_input_tokens=4096), mode=0o400)
+        self.assertEqual(self.run_main("\n\n-\n\n")[0], 0)
+        self.assertNotIn("max_input_tokens", json.loads(self.path.read_text()))
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o400)
+
+    def test_invalid_fields_preserve_exact_old_bytes_and_mode(self):
+        for answer in ("0", "-1", "2.5", "true"):
+            self.seed()
+            before = self.path.read_bytes()
+            self.assertEqual(self.run_main(f"\n\n{answer}\n\n")[0], 1)
+            self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.run_main("\n\n\n8193\n")[0], 1)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_cancellation_preserves_old_file(self):
+        self.seed()
+        before = self.path.read_bytes()
+        self.assertEqual(self.run_main("")[0], 130)
+        with mock.patch("builtins.open", return_value=io.StringIO("\n" * 4)), \
+             mock.patch.object(helper.getpass, "getpass", side_effect=KeyboardInterrupt), \
+             mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(helper.main([]), 130)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_bad_existing_json_not_replaced(self):
+        self.seed()
+        for raw in ("{broken", "[]", "null"):
+            self.path.write_text(raw)
+            self.assertEqual(self.run_main()[0], 1)
+            self.assertEqual(self.path.read_text(), raw)
+
+    def test_reject_target_and_ancestor_symlinks_and_special_files(self):
+        target = self.home / "target"
+        target.write_text(json.dumps(VALID))
+        self.path.parent.mkdir(parents=True)
+        self.path.symlink_to(target)
+        self.assertEqual(self.run_main()[0], 1)
+        self.assertEqual(json.loads(target.read_text()), VALID)
+        # Remove only the test-owned path whose identity/type was just checked.
+        self.assertTrue(self.path.is_symlink())
+        self.path.unlink()
+        os.mkfifo(self.path)
+        self.assertEqual(self.run_main()[0], 1)
+        self.assertTrue(stat.S_ISFIFO(self.path.stat().st_mode))
+        self.path = self.home / "linked/llm.json"
+        (self.home / "linked").symlink_to(target.parent, target_is_directory=True)
+        os.environ["VOICE_IME_LLM_CONFIG"] = str(self.path)
+        self.assertEqual(self.run_main()[0], 1)
+
+    def test_reject_hardlinks_and_writable_parent(self):
+        self.seed()
+        os.link(self.path, self.home / "hardlink")
+        self.assertEqual(self.run_main()[0], 1)
+        self.path.parent.chmod(0o777)
+        self.assertEqual(self.run_main()[0], 1)
+
+    def test_reject_repository_and_general_config_paths(self):
+        for path in (ROOT / "llm-private-test.json", self.home / "config.json", self.home / "general-private.json"):
+            with mock.patch.dict(os.environ, VOICE_IME_LLM_CONFIG=str(path), VOICE_IME_CONFIG=str(self.home / "general-private.json")):
+                self.assertEqual(self.run_main()[0], 1)
+            self.assertFalse(path.exists())
+
+    def test_write_failure_keeps_old_file_and_cleans_private_temp(self):
+        self.seed(mode=0o640)
+        before = self.path.read_bytes()
+        def fail_replace(source, target, **kwargs):
+            info = os.stat(source, dir_fd=kwargs["src_dir_fd"], follow_symlinks=False)
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+            raise OSError("fake-private-key must not escape")
+        with mock.patch.object(helper.os, "replace", side_effect=fail_replace):
+            self.assertEqual(self.run_main(key="new-fake-key")[0], 1)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o640)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_fsync_failure_and_getpass_warning_leave_old_bytes_unchanged(self):
+        self.seed()
+        before = self.path.read_bytes()
+        with mock.patch.object(helper.os, "fsync", side_effect=OSError("private diagnostic")):
+            self.assertEqual(self.run_main(key="replacement-fake-key")[0], 1)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+        with mock.patch("builtins.open", return_value=io.StringIO("\n" * 4)), \
+             mock.patch.object(helper.getpass, "getpass", side_effect=helper.getpass.GetPassWarning("no echo control")), \
+             mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(helper.main([]), 1)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_new_defaults_omit_input_budget_and_preserve_key_on_next_edit(self):
+        self.assertEqual(self.run_main("https://provider.test/v1\nmodel-x\n\n\n", VALID["api_key"])[0], 0)
+        data = json.loads(self.path.read_text())
+        self.assertNotIn("max_input_tokens", data)
+        self.assertEqual(data["max_tokens"], 1024)
+        self.assertEqual(self.run_main()[0], 0)
+        self.assertEqual(json.loads(self.path.read_text()), data)
+
+    def test_concurrent_file_edit_is_not_overwritten(self):
+        self.seed()
+        store = helper.ConfigStore(self.path)
+        self.addCleanup(store.close)
+        store.read()
+        self.path.write_text("concurrent edit")
+        with self.assertRaises(helper.SafeError):
+            store.save(VALID)
+        self.assertEqual(self.path.read_text(), "concurrent edit")
+
+    def test_wrapper_help_and_unknown_arguments_never_echo_secret(self):
+        for args, code in ((("--help",), 0), (("--api-key", "fake-private-key"), 1)):
+            ran = subprocess.run(["bash", str(ROOT / "scripts/setup-llm-cloud.sh"), *args], env=self.env,
+                                 capture_output=True, text=True, timeout=5, start_new_session=True)
+            self.assertEqual(ran.returncode, code)
+            self.assertEqual(ran.stdout, "")
+            self.assertNotIn("fake-private-key", ran.stderr)
+
+    def test_real_tty_works_with_piped_stdin_and_key_absent_from_argv_and_echo(self):
+        import fcntl
+        import pty
+        import termios
+        master, slave = pty.openpty()
+        def controlling_tty():
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        proc = subprocess.Popen([sys.executable, str(HELPER)], env=self.env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(slave,), preexec_fn=controlling_tty)
+        os.close(slave)
+        output = bytearray()
+        def prompt(text):
+            deadline = time.monotonic() + 5
+            while text.encode() not in output:
+                left = deadline - time.monotonic()
+                self.assertGreater(left, 0, output.decode(errors="replace"))
+                ready, _, _ = select.select([proc.stderr], [], [], left)
+                self.assertTrue(ready)
+                chunk = os.read(proc.stderr.fileno(), 4096)
+                self.assertTrue(chunk, output.decode(errors="replace"))
+                output.extend(chunk)
+        try:
+            for marker, answer in (("base_url（", "https://provider.test/v1"), ("model（", "model-x"),
+                                   ("max_input_tokens 输入", "4096"), ("max_tokens 输出", "512")):
+                prompt(marker)
+                os.write(master, (answer + "\n").encode())
+            prompt("API Key（隐藏输入")
+            self.assertNotIn(VALID["api_key"].encode(), Path(f"/proc/{proc.pid}/cmdline").read_bytes())
+            os.write(master, (VALID["api_key"] + "\n").encode())
+            stdout, stderr = proc.communicate(timeout=5)
+            output.extend(stderr)
+            self.assertEqual(proc.returncode, 0, output.decode())
+            self.assertEqual(stdout, b"")
+            self.assertNotIn(VALID["api_key"].encode(), output)
+            echoed = bytearray()
+            while select.select([master], [], [], 0)[0]:
+                try:
+                    echoed.extend(os.read(master, 4096))
+                except OSError:
+                    break
+            self.assertNotIn(VALID["api_key"].encode(), echoed)
+            self.assertEqual(json.loads(self.path.read_text())["api_key"], VALID["api_key"])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            os.close(master)
+
+
+if __name__ == "__main__":
+    unittest.main()
