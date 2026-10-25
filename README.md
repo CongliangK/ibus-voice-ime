@@ -51,7 +51,13 @@ cd ibus-voice-ime
 ./setup.sh
 ```
 
-安装向导会交互询问语音方案（本地 / 云端 / 仅键盘）、模型分档、热键等；**每题都有默认值，直接回车即可**。常用选项：
+安装向导会交互询问语音方案（本地 / 云端 / 仅键盘）、模型分档、热键等；**每题都有默认值，直接回车保持现配置，不会自动新增秘密或启用云上传**。curl 安装在有控制终端时也提供相同向导。
+
+正常交互安装还可主动选择：
+- **配置 LLM 后处理**：执行确认后，独立安全入口询问 OpenAI 兼容地址、隐藏 API Key、模型 ID、输入/输出 token 预算；保存在用户私有 0600 配置，不进入向导结果或普通用户配置。
+- **本地 Qwen 的显存不足云兜底**：CUDA 显存不足时将**当次音频上传硅基流动，可能计费**；保持 Qwen 本地主渠道，不切换到云主后端。可录入 ASR 模型名，默认 `FunAudioLLM/SenseVoiceSmall`，已有值回车保持。原文热键只是不做 LLM，**不代表音频不上云**。细节与边界见 [ASR 文档](<docs/asr-backends.md#qwen-显存不足时的当次云兜底可选>)。
+
+`--dry-run` 只展示计划，不索要密钥、不联网、不调用配置 helper（沿用已有 LLM 文件的只读校验与开关预览）；`--defaults` / `--yes` / `--non-interactive` 不新增这两项秘密交互。`--prepare-only` / `--reconfigure` 也不提供新的立即详配/启用入口，保留已有开关，需配置秘密时使用下方独立入口。常用选项：
 
 - `--keyboard-only`：只装键盘输入（Rime 拼音），不下载语音模型
 - `--cloud siliconflow` / `--cloud mimo`：语音走云端（需自备 API Key）
@@ -90,10 +96,10 @@ VOICE_IME_SILICONFLOW_API_KEY='sk-xxx' ./scripts/switch-siliconflow-asr.sh   # �
 听写结果可交给任意 OpenAI 兼容的云端大模型做润色（补标点、整理成 Markdown、去口水词）：
 
 ```bash
-./scripts/setup-llm-cloud.sh    # 交互式生成 ~/.config/ibus-voice-ime/llm.json
+python3 scripts/configure-llm-cloud.py    # 隐藏输入密钥，配置地址/模型/输入输出预算
 ```
 
-短句默认不整理（`min_chars: 50`），LLM 失败时自动回退提交原始识别文本。设计细节见 [AGENTS.md](AGENTS.md)。
+短句默认不整理（`min_chars: 50`）。可选 `max_input_tokens` 是全 messages 的保守输入估算预算（不是模型精确分词或总窗口）；超限跳过整理，保留完整原文。`max_tokens` 为输出 token 上限（16–8192），任何模型报告 length 截断同样保留完整原文；LLM 失败也回退原文。设计细节见 [AGENTS.md](AGENTS.md)。
 
 ### 常用配置
 

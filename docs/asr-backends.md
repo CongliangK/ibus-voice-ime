@@ -25,6 +25,24 @@
 - **恢复**：缺项目 venv 不回退系统 Python；启动等待/模型锁有限时，识别或预热超时只回收自有 sidecar，外部服务不误杀。总处理 watchdog 恢复 UI 并丢弃迟到结果，不代表能取消任意后端线程。
 - **如实说明**：需要 NVIDIA GPU；首次启动加载模型需要 30 秒到数分钟；语音识别前有分级降噪链（默认 RNNoise 档，约 130ms 延迟）。另一台 Fedora 安装 3.12 后卡住的具体 traceback 尚缺，不能由本机验收推断该机器已修复。
 
+### Qwen 显存不足时的当次云兜底（可选）
+
+正常交互安装选择本地 Qwen 后，可以主动启用 `asr.qwen3.cloud_fallback`（默认 false；环境覆盖 `VOICE_IME_QWEN_ASR_CLOUD_FALLBACK`）。**CUDA 显存不足时会把当次音频送至硅基流动，可能计费**；原文热键只跳过 LLM，也可能上传音频。回车默认保持已有配置，不自动启用。
+
+- 保留 `asr.backend=qwen3-asr` 和本地主渠道，**不启用** `asr.siliconflow.enabled`。安装入口不会为兜底调用切换脚本，不因配置兜底重启 IBus。
+- 沿用既有 `asr.siliconflow.{base_url,model,timeout,max_data_mb,api_key_secret}`；向导只增 ASR 模型名输入，默认 `FunAudioLLM/SenseVoiceSmall`，已有值可回车保持。计费以控制台为准。
+- 已有有效环境/BWS 密钥可保留；缺密钥时由独立 `cloud_credentials siliconflow configure` 隐藏录入私有 0600 文件，确认就绪后才应用开启。此检查不联网验证 API 配额。秘密不进向导 JSON、普通配置、argv 或日志。
+- 只在严格识别的 CUDA OOM / 显存预检失败上云；超时、普通错误、无 GPU 等不作为自动上传授权。保留既有预检选小档行为，**不承诺推理 OOM 后一定先重试小档**。旧 sidecar 的一般 `oom` 错误码不视为授权，需要升级并重启到新错误协议才生效。
+- 兜底只影响当次请求，不修改后续主渠道；watchdog 恢复 UI/丢弃迟到结果，**不保证取消后台线程或撤回已发送的云请求/音频**。
+- `--defaults`、无人值守、prepare-only 与 reconfigure 不新增秘密交互；需要另行配置时在仓库根运行：
+
+```bash
+PYTHONPATH=src python3 -m ibus_voice_ime.asr.cloud_credentials siliconflow configure
+PYTHONPATH=src python3 -m ibus_voice_ime.asr.cloud_credentials siliconflow status
+```
+
+本轮安装回归为离线 PTY + mock helper，不代表真实 CUDA OOM、GPU 或云 API 已验收；现有 SiliconFlow Beta 边界仍适用。
+
 ### MiMo-V2.5-ASR 本地 sidecar
 
 小米 MiMo 大模型 ASR 的本地部署（`scripts/setup-mimo-asr.sh` 下载模型与 Audio Tokenizer，`switch-mimo-asr.sh` 启用）。模型大、资源占用高，属于「想本地跑更大模型」的进阶选项，日常使用与 Qwen3-ASR 无本质差异。
@@ -86,8 +104,8 @@ export VOICE_IME_ASR_CMD='my-asr-command {wav}'
 
 ## 密钥与隐私策略
 
-- 云端 Key **不写入任何持久化配置**：推荐用 Bitwarden Secrets Manager，`run-engine.sh` 启动时运行时注入引擎进程；该策略由 `tests/test_secret_persistence_policy.py` 守护。
-- 本地后端（Qwen3-ASR / MiMo sidecar / vosk / 自定义命令）音频不出本机。
+- 云端 Key **不写普通 config.json 或向导结果**；推荐环境变量 / Bitwarden Secrets Manager 运行时注入。SiliconFlow 也支持由安全 helper 保存到用户私有 0600 `asr-secrets.json`（XDG 路径与覆盖项见 [配置文档](<configuration.md>)），LLM 使用独立私有 0600 `llm.json`；二者均 gitignore。
+- 本地 Qwen 默认不上传音频；**显式启用云兜底是例外**。MiMo sidecar / vosk 及本机自定义命令可保持本地，但自定义命令是否联网由其实现决定。
 - 云端后端（MiMo 云 / 火山 / 硅基流动）音频会上传服务商，按需取舍。
 
 ## 选型建议

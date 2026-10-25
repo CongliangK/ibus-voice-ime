@@ -31,6 +31,7 @@ PROXY_ARGS=() INIT_ARGS=() WIZARD_ARGS=()
 INIT_LOG=""
 WIZARD_RESULT="" WIZARD_OWNED_RESULT="" HOTKEYS_CHANGED="未改动（跳过向导）" VOICE_CHANGED=0
 LLM_SUMMARY="未改动（跳过向导）"
+LLM_CONFIGURE=0 FALLBACK_CONFIGURE=0 SECRET_CONFIG_ALLOWED=0
 # pip 包源向导值：official/tsinghua/custom（回车保持用户显式设置的自定义 URL）/
 # absent（题目未出现，如云端/仅键盘方案）。custom 态另带向导解析出的原始 URL
 # （仅 environment.d 持久行有值、进程环境没有时用于注入当次子进程链）。
@@ -150,6 +151,12 @@ if [[ "$RECONFIGURE" -eq 1 ]]; then
   WIZARD_ARGS+=(--reconfigure)
 fi
 
+# 只有正常逐题交互安装可请求新的秘密配置；prepare/reconfigure 保持原边界。
+if [[ "$RECONFIGURE" -eq 0 && "$PREPARE_ONLY" -eq 0 && "$DEFAULTS" -eq 0 && "$ASSUME_YES" -eq 0 && -t 0 ]]; then
+  SECRET_CONFIG_ALLOWED=1
+else
+  WIZARD_ARGS+=(--no-secret-config)
+fi
 # 自动默认保留旧入口的本地模型下载集合；显式 --defaults 和交互以向导选择为准。
 if [[ "$DEFAULTS" -eq 1 || "$ASSUME_YES" -eq 1 || ! -t 0 ]]; then
   WIZARD_ARGS+=(--defaults)
@@ -212,6 +219,15 @@ def preview():
             raise ValueError(f'hotkeys.{name} 字段非法：热键不合法')
     if 'postprocess' not in r or (r['postprocess'] is not None and type(r['postprocess']) is not bool):
         raise ValueError('postprocess 字段非法：必须为布尔值或 null')
+    for name in ('llm_configure', 'qwen_cloud_fallback'):
+        if name in r and type(r[name]) is not bool:
+            raise ValueError(f'{name} 字段非法：必须为布尔值')
+    if 'siliconflow_model' in r:
+        model = r['siliconflow_model']
+        if type(model) is not str or not model.strip() or len(model) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in model):
+            raise ValueError('siliconflow_model 字段非法：必须为非空模型名')
+    if r.get('qwen_cloud_fallback') and plan != 'local-qwen':
+        raise ValueError('qwen_cloud_fallback 字段非法：启用入口仅支持本地 Qwen')
     # pip 包源：仅本地 Qwen 方案出现该题（键可缺省=云端/仅键盘方案未提问）。
     # 三态当前值：official（default 哨兵）/ tsinghua（默认）/ custom（用户显式
     # 设置的自定义 URL，回车/无人值守保持）。
@@ -259,8 +275,11 @@ def preview():
                           for name, key, legacy, fallback in keys)
     target = r['postprocess']
     llm_path = llm_cloud_config.config_path()
-    if target is None:
-        llm_summary = '未配置云端 LLM（llm.json 不存在）'
+    if r.get('llm_configure'):
+        llm_summary = '执行确认后由独立 helper 配置连接/API Key/模型/输入输出 token 预算'
+        llm_summary += '（保持 helper 的 enabled）' if target is None else f'（目标：{"开" if target else "关"}）'
+    elif target is None:
+        llm_summary = '保持已有云端 LLM' if llm_path.exists() else '未配置云端 LLM（llm.json 不存在）'
     else:
         if not llm_path.exists():
             raise ValueError('postprocess 字段非法：llm.json 不存在，不能修改云端 LLM 开关')
@@ -282,6 +301,8 @@ def preview():
     print(llm_summary)
     print(r['pip_index'] if 'pip_index' in r else 'absent')
     print(r.get('pip_index_url') or '')
+    print('1' if r.get('llm_configure') else '0')
+    print('1' if r.get('qwen_cloud_fallback') else '0')
     for name, flag in (('rime_ice', '--no-rime-ice'), ('zhwiki', '--no-zhwiki'),
                        ('moegirl', '--no-moegirl'), ('denoise', '--no-denoise')):
         if not assets[name]: print(flag)
@@ -323,7 +344,8 @@ PY
     absent) ;;
     *) echo "错误：向导结果的 pip 包源不合法：$PIP_INDEX" >&2; exit 2 ;;
   esac
-  for ((i=8; i<${#VALUES[@]}; i++)); do INIT_ARGS+=("${VALUES[i]}"); done
+  LLM_CONFIGURE="${VALUES[8]}" FALLBACK_CONFIGURE="${VALUES[9]}"
+  for ((i=10; i<${#VALUES[@]}; i++)); do INIT_ARGS+=("${VALUES[i]}"); done
   case "$VOICE_PLAN" in
     local-qwen) export VOICE_IME_QWEN_ASR_SIZES="$QWEN_SIZES" VOICE_IME_QWEN_ASR_MODEL="$QWEN_MODEL" ;;
     keyboard-only) INIT_ARGS+=(--no-voice); CLOUD="" ;;
@@ -372,6 +394,13 @@ else
     esac
     [[ "$SKIP_DOCTOR" -eq 1 ]] || PLAN+=("整体体检：scripts/doctor.sh")
   fi
+fi
+if [[ "$LLM_CONFIGURE" -eq 1 ]]; then
+  PLAN=("独立 LLM 配置：scripts/configure-llm-cloud.py（隐藏输入 API Key，0600 私有文件；不联网测试）" "${PLAN[@]}")
+fi
+if [[ "$FALLBACK_CONFIGURE" -eq 1 ]]; then
+  PLAN=("Qwen 云兜底：先检查凭据，正常交互安装缺凭据时由 cloud_credentials siliconflow configure 隐藏输入；成功后才应用开关" "${PLAN[@]}")
+  echo '注意：CUDA 显存不足时，当次音频将上传硅基流动，可能计费；保持 Qwen 本地主渠道，不启用 SiliconFlow 主后端。原文热键也可能上传音频。'
 fi
 echo "== 执行计划 =="
 if [[ "$VERIFY_ONLY" -eq 0 ]]; then
@@ -434,6 +463,34 @@ PY_CARD
   printf '\n== 开始使用 ==\n① Super+Space 切到「自定义语音输入法」\n② 焦点一个文本框\n%s\n' "$details"
 }
 
+# dry-run 已退出，且用户已确认：秘密只在 helper 的 /dev/tty 中传递，
+# 不进入向导 JSON、shell 变量、argv 或安装日志；任一失败/取消立即停止。
+if [[ "$LLM_CONFIGURE" -eq 1 ]]; then
+  if [[ "$SECRET_CONFIG_ALLOWED" -ne 1 ]]; then
+    echo '错误：本模式不提供 LLM 详细配置；请独立运行 python3 scripts/configure-llm-cloud.py。' >&2
+    exit 2
+  fi
+  "$PYTHON" "$ROOT_DIR/scripts/configure-llm-cloud.py"
+fi
+if [[ "$FALLBACK_CONFIGURE" -eq 1 ]]; then
+  if [[ "$SECRET_CONFIG_ALLOWED" -eq 1 ]]; then
+    if ! "$PYTHON" -m ibus_voice_ime.asr.cloud_credentials siliconflow status >/dev/null; then
+      "$PYTHON" -m ibus_voice_ime.asr.cloud_credentials siliconflow configure
+    fi
+    # configure 的 exit0 也可能是明确安全跳过；必须再次确认就绪。
+    if ! "$PYTHON" -m ibus_voice_ime.asr.cloud_credentials siliconflow status >/dev/null; then
+      echo '错误：硅基流动凭据尚不可用，未启用云兜底、未安装；请先运行 PYTHONPATH=src python3 -m ibus_voice_ime.asr.cloud_credentials siliconflow configure。' >&2
+      exit 1
+    fi
+  else
+    # 兼容旧结果/无人值守：只允许保持已经开启的兜底，不静默新启用。
+    if ! "$PYTHON" -c 'from ibus_voice_ime import config; raise SystemExit(0 if config.get("asr.qwen3.cloud_fallback", default=False) is True else 1)'; then
+      echo '错误：本模式不能新启用 Qwen 云兜底；请在正常交互安装中确认音频上传并配置凭据。' >&2
+      exit 2
+    fi
+    echo '保持已有 Qwen 云兜底开关（本模式未检查凭据，不代表云服务已就绪）。'
+  fi
+fi
 if [[ -n "$WIZARD_RESULT" ]]; then
   step "应用向导配置"
   APPLIED="$("$PYTHON" "$ROOT_DIR/scripts/apply-wizard-config.py" "$WIZARD_RESULT")"

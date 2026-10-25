@@ -493,6 +493,8 @@ if name == 'init.sh':
             del payload[field]
             invalid.append((field, payload))
         for field, value in (('hotkeys', []), ('postprocess', 1), ('assets', 'bad'), ('voice_plan', []),
+                             ('llm_configure', 1), ('qwen_cloud_fallback', 'true'),
+                             ('siliconflow_model', ''), ('siliconflow_model', 'bad\nmodel'),
                              ('qwen_sizes', [None]), ('qwen_model', False)):
             invalid.append((field, result_payload(**{field: value})))
         invalid.extend((('hotkeys.raw', result_payload(hotkeys={'voice': 'Ctrl+V', 'paste': 'Ctrl+P'})),

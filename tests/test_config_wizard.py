@@ -139,7 +139,7 @@ class ConfigWizardTest(unittest.TestCase):
     def test_piped_zero_at_assets_clears_all_assets(self):
         # 管道交互里资产多选输 0 = 一个都不装（红队：此前空集不可达）。
         # 本地 Qwen 方案新增 pip 包源题（第 4 题），前导回车相应 +1。
-        ran = self.wizard(text="\n" * 7 + "0\n")
+        ran = self.wizard(text="\n" * 9 + "0\n")
         self.assertEqual(ran.returncode, 0, ran.stderr)
         result = json.loads(self.result.read_text())
         self.assertEqual(result["assets"],
@@ -425,6 +425,66 @@ class ConfigWizardTest(unittest.TestCase):
         self.assertTrue(Path(ran.stdout.strip()).name.startswith("ibus-voice-ime-wizard-"))
         self.assertEqual(list(self.home.glob("ibus-voice-ime-wizard-*.json")), [])
 
+    def test_new_cloud_choices_default_to_keep_without_secrets(self):
+        self.config.write_text(json.dumps({'asr': {'qwen3': {'cloud_fallback': True},
+                                                  'siliconflow': {'model': 'existing/model'}}}))
+        for args in (('--defaults',), ('--reconfigure', '--defaults'), ('--no-secret-config', '--defaults')):
+            with self.subTest(args=args):
+                ran = self.wizard(*args)
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                result = json.loads(self.result.read_text())
+                self.assertFalse(result['llm_configure'])
+                self.assertNotIn('qwen_cloud_fallback', result)  # 稀疏：缺省保持，不写 false。
+                self.assertNotIn('siliconflow_model', result)
+                self.assertNotIn('现在配置/编辑', ran.stderr)
+
+    def test_piped_cloud_choices_only_record_nonsecret_intent(self):
+        ran = self.wizard(text="\n" * 7 + "2\n2\nQwen/Qwen3-ASR-1.7B\n\n")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        result = json.loads(self.result.read_text())
+        self.assertTrue(result['llm_configure'])
+        self.assertIsNone(result['postprocess'])
+        self.assertTrue(result['qwen_cloud_fallback'])
+        self.assertEqual(result['siliconflow_model'], 'Qwen/Qwen3-ASR-1.7B')
+        for warning in ('当次音频上传硅基流动', '可能计费', '不切换本地主渠道', '原文热键'):
+            self.assertIn(warning, ran.stderr)
+        self.assertFalse(self.llm.exists())
+        self.assertFalse(self.config.exists())
+
+    def test_new_optional_fields_reject_nonbooleans_before_write(self):
+        self.assertEqual(self.wizard('--defaults').returncode, 0)
+        baseline = json.loads(self.result.read_text())
+        for field in ('llm_configure', 'qwen_cloud_fallback'):
+            for value in (0, 1, 'true', None, [], {}):
+                with self.subTest(field=field, value=value):
+                    self.result.write_text(json.dumps(dict(baseline, **{field: value})))
+                    ran = self.apply()
+                    self.assertNotEqual(ran.returncode, 0)
+                    self.assertIn(field, ran.stderr)
+                    self.assertFalse(self.config.exists())
+
+    def test_optional_mapping_is_sparse_and_does_not_switch_cloud_channel(self):
+        import runpy
+        namespace = runpy.run_path(str(ROOT / 'scripts/apply-wizard-config.py'))
+        self.assertEqual(self.wizard('--defaults').returncode, 0)
+        baseline = json.loads(self.result.read_text())
+        make_updates = namespace['make_updates']
+        self.assertNotIn('asr.qwen3.cloud_fallback', make_updates(baseline))
+        for enabled in (True, False):
+            result = dict(baseline, qwen_cloud_fallback=enabled,
+                          siliconflow_model='Qwen/Qwen3-ASR-1.7B')
+            updates = make_updates(result)
+            self.assertIs(updates['asr.qwen3.cloud_fallback'], enabled)
+            self.assertEqual(updates['asr.siliconflow.model'], 'Qwen/Qwen3-ASR-1.7B')
+            self.assertEqual(updates['asr.backend'], 'qwen3-asr')
+            self.assertIs(updates['asr.siliconflow.enabled'], False)
+        for postprocess in (True, False, None):
+            # 详配与非秘密 enabled 选择独立；helper 后应用 bool，null 保持。
+            make_updates(dict(baseline, llm_configure=True, postprocess=postprocess))
+        for model in ('', 'bad\nmodel', False, 'a' * 257):
+            with self.assertRaises(ValueError):
+                make_updates(dict(baseline, siliconflow_model=model))
+
     def test_empty_input_cancels_without_writing_result(self):
         ran = self.wizard()
         self.assertNotEqual(ran.returncode, 0)
@@ -432,24 +492,24 @@ class ConfigWizardTest(unittest.TestCase):
         self.assertFalse(self.config.exists())
 
     def test_numbered_plan_selects_nondefault_and_assets_share_one_question(self):
-        ran = self.wizard(text="2\n\n\n\n1,4\n")
+        ran = self.wizard(text="2\n\n\n\n\n1,4\n")
         self.assertEqual(ran.returncode, 0, ran.stderr)
         result = json.loads(self.result.read_text())
         self.assertEqual(result["voice_plan"], "siliconflow")
         self.assertEqual(result["assets"], dict(rime_ice=True, zhwiki=False, moegirl=False, denoise=True))
         self.assertNotIn("本地 Qwen 下载", ran.stderr)
         self.assertEqual(ran.stdout, str(self.result) + "\n")
-        self.assertEqual(ran.stderr.count("已选："), 5)
+        self.assertEqual(ran.stderr.count("已选："), 6)
 
     def test_numbered_plan_invalid_number_reprompts(self):
-        ran = self.wizard(text="9\n2\n" + "\n" * 4)
+        ran = self.wizard(text="9\n2\n" + "\n" * 5)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertIn("输入不合法", ran.stderr)
         self.assertEqual(json.loads(self.result.read_text())["voice_plan"], "siliconflow")
 
     def test_numbered_download_both_model_and_llm_toggle(self):
         self.write_llm(enabled=True)
-        ran = self.wizard(text="\n3\n2\n\n\n\n\n2\n\n")
+        ran = self.wizard(text="\n3\n2\n\n\n\n\n2\n\n\n\n")
         self.assertEqual(ran.returncode, 0, ran.stderr)
         result = json.loads(self.result.read_text())
         self.assertEqual(result["qwen_sizes"], ["0.6B", "1.7B"])
@@ -459,7 +519,7 @@ class ConfigWizardTest(unittest.TestCase):
 
     def test_numbered_assets_cannot_reenable_explicit_overrides(self):
         ran = self.wizard("--voice-plan", "keyboard-only", "--no-zhwiki", "--no-denoise",
-                          text="\n\n\n1,2\n")
+                          text="\n\n\n\n1,2\n")
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(json.loads(self.result.read_text())["assets"],
                          dict(rime_ice=True, zhwiki=False, moegirl=True, denoise=False))
@@ -467,7 +527,7 @@ class ConfigWizardTest(unittest.TestCase):
         self.assertNotIn("安装 RNNoise", ran.stderr)
 
     def test_numbered_model_outside_download_set_reprompts(self):
-        ran = self.wizard(text="\n2\n1\n2\n" + "\n" * 5)
+        ran = self.wizard(text="\n2\n1\n2\n" + "\n" * 7)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertIn("默认模型必须在本次下载集合中", ran.stderr)
         result = json.loads(self.result.read_text())
