@@ -88,6 +88,7 @@ ENV_MAP: dict[str, str] = {
     "VOICE_IME_ASR_SIDECAR_MAX_BODY_BYTES": "asr.sidecar_max_body_bytes",
     # ---- asr.qwen3 (local Qwen3-ASR sidecar) --------------------------------
     "VOICE_IME_QWEN_ASR": "asr.qwen3.enabled",
+    "VOICE_IME_QWEN_ASR_CLOUD_FALLBACK": "asr.qwen3.cloud_fallback",
     "VOICE_IME_QWEN_ASR_HOST": "asr.qwen3.host",
     "VOICE_IME_QWEN_ASR_PORT": "asr.qwen3.port",
     "VOICE_IME_QWEN_ASR_PYTHON": "asr.qwen3.python",

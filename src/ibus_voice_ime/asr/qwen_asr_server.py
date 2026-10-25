@@ -17,6 +17,7 @@ from typing import Any
 from ibus_voice_ime import config
 from ibus_voice_ime.asr import sidecar_http
 from ibus_voice_ime.asr.qwen_diagnostics import classify_error, missing_python_header_hint
+from ibus_voice_ime.asr.qwen_errors import QwenVramError, cuda_memory_error_code
 
 _MODEL = None
 _MODEL_ID = ""
@@ -164,6 +165,7 @@ class ModelManager:
         self._last_activity = time.monotonic()
         self._load_error: str = ""  # last acquire_for_inference failure, exposed via /health
         self._load_failed_at = 0.0
+        self._load_error_code = ""  # strict typed metadata, never inferred from text
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -198,6 +200,10 @@ class ModelManager:
         """Last model-load failure (empty string when the last acquire succeeded)."""
         return self._load_error
 
+    @property
+    def load_error_code(self) -> str:
+        return self._load_error_code
+
     # ---- request path ----------------------------------------------------
     def acquire_for_inference(self) -> None:
         """Make the best model live on the GPU and ready to infer.
@@ -217,6 +223,7 @@ class ModelManager:
             self._ensure_active_locked()
             self._last_activity = time.monotonic()
             self._load_error = ""
+            self._load_error_code = ""
             self._load_failed_at = 0.0
         except Exception as exc:  # never let model management crash a request
             import traceback
@@ -224,8 +231,11 @@ class ModelManager:
             # Full traceback (and gcc stderr) belongs in the log. Keep a bounded
             # but useful HTTP detail; do not cut off the end of compiler errors.
             self._load_error = f"{type(exc).__name__}: {exc}"[-8192:]
+            self._load_error_code = cuda_memory_error_code(
+                exc, config.env_str("VOICE_IME_QWEN_ASR_DEVICE_MAP", "cuda:0")
+            )
             category, _ = classify_error(self._load_error)
-            self._load_failed_at = time.monotonic() if category != "oom" else 0.0
+            self._load_failed_at = time.monotonic() if not self._load_error_code and category != "oom" else 0.0
             traceback.print_exc()
             print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
                   f"Qwen3-ASR acquire_for_inference failed [{category}]: {exc}", flush=True)
@@ -251,6 +261,8 @@ class ModelManager:
         if self._active in self._paths and (len(self._paths) == 1 or self._active == "1.7b"):
             return  # already serving the largest model; do not re-probe
         free_mib = self._probe_free_vram_mib()
+        if self._active == "0.6b" and (free_mib is None or free_mib < self._vram_min["1.7b"]):
+            return  # reuse allocated VRAM; only cold activation requires the minimum
         want = self._pick_target(free_mib)
         if self._active == want:
             return
@@ -272,15 +284,21 @@ class ModelManager:
             only = next(iter(self._paths))
             need = self._vram_min[only]
             if free_mib is not None and free_mib < need:
-                raise RuntimeError(
+                raise QwenVramError(
                     f"显存不足：{only} 模型约需 {need} MiB 空闲显存，当前仅 {free_mib} MiB。"
                     "关闭占用显存的程序后重试，或安装 0.6B 模型"
-                    "（./scripts/setup-qwen-asr.sh 会同时下载两档）以获得自动降级。"
+                    "（./scripts/setup-qwen-asr.sh 会同时下载两档）以获得自动降级。",
+                    "vram_insufficient",
                 )
             return only
         if "1.7b" in self._paths and free_mib is not None and free_mib >= self._vram_min["1.7b"]:
             return "1.7b"
         if "0.6b" in self._paths:
+            if free_mib is not None and free_mib < self._vram_min["0.6b"]:
+                raise QwenVramError(
+                    f"显存不足：0.6b 模型约需 {self._vram_min['0.6b']} MiB 空闲显存，当前仅 {free_mib} MiB。",
+                    "vram_insufficient",
+                )
             return "0.6b"
         return next(iter(self._paths))
 
@@ -310,6 +328,8 @@ class ModelManager:
 
             index = 0
             device_map = config.env_str("VOICE_IME_QWEN_ASR_DEVICE_MAP", "cuda:0")
+            if not device_map.startswith("cuda"):
+                return None
             if ":" in device_map:
                 try:
                     index = int(device_map.rsplit(":", 1)[1])
@@ -547,7 +567,7 @@ def _qwen_language(payload: dict[str, Any]) -> Any:
         return None
     return language
 
-def _classified_error_payload(detail: str) -> dict[str, str]:
+def _classified_error_payload(error: Exception | str) -> dict[str, str]:
     """Build the 500 body, upgrading generic triton/compiler errors.
 
     Triton swallows gcc's stderr (the ``fatal error: Python.h`` line only
@@ -557,7 +577,9 @@ def _classified_error_payload(detail: str) -> dict[str, str]:
     and, if missing, reclassify as ``python_headers`` with a version-matched
     fix command instead of a multi-cause guess.
     """
-    category = classify_error(detail)[0]
+    detail = str(error)
+    strict_code = cuda_memory_error_code(error, config.env_str("VOICE_IME_QWEN_ASR_DEVICE_MAP", "cuda:0")) if isinstance(error, Exception) else ""
+    category = strict_code or classify_error(detail)[0]
     if category in {"triton_compile", "compiler"}:
         hint = missing_python_header_hint()
         if hint:
@@ -583,6 +605,8 @@ def _handle_transcribe(handler: BaseHTTPRequestHandler) -> None:
             # 这里必须带出来，否则用户只看到自引用的泛化句，真实原因
             # （OOM/CPU torch/驱动不匹配/模型文件损坏）全被吞掉。
             detail = _MANAGER.load_error if _MANAGER is not None else ""
+            if _MANAGER is not None and getattr(_MANAGER, "load_error_code", "") in {"cuda_oom", "vram_insufficient"}:
+                raise QwenVramError(detail, _MANAGER.load_error_code)
             raise RuntimeError(
                 "no Qwen3-ASR model is active on the GPU"
                 + (f": {detail}" if detail else "")
@@ -625,6 +649,8 @@ def _handle_warm(handler: BaseHTTPRequestHandler) -> None:
         active = _MANAGER.active_model() if _MANAGER is not None else _MODEL
         error = _MANAGER.load_error if _MANAGER is not None else ""
         if active is None or error:
+            if _MANAGER is not None and getattr(_MANAGER, "load_error_code", "") in {"cuda_oom", "vram_insufficient"}:
+                raise QwenVramError(error, _MANAGER.load_error_code)
             raise RuntimeError("no Qwen3-ASR model is active on the GPU" + (f": {error}" if error else ""))
         active_id = _MANAGER.active_id if _MANAGER is not None else _MODEL_ID
         active_alias = _MANAGER.active_alias if _MANAGER is not None else None
@@ -651,7 +677,7 @@ class Handler(BaseHTTPRequestHandler):
             active_id = _MANAGER.active_id if _MANAGER is not None else _MODEL_ID
             loaded = (_MANAGER.active_model() if _MANAGER is not None else _MODEL) is not None
             error = _MANAGER.load_error if _MANAGER is not None else ""
-            category, _ = classify_error(error) if error else ("", "")
+            category = (getattr(_MANAGER, "load_error_code", "") if _MANAGER is not None else "") or (classify_error(error)[0] if error else "")
             _send_json(self, 200, {
                 "status": "error" if error else ("ready" if loaded else "idle"),
                 "model": active_id, "loaded": loaded, "ready": loaded and not error,
@@ -671,7 +697,7 @@ class Handler(BaseHTTPRequestHandler):
                 import traceback
 
                 traceback.print_exc()
-                _send_json(self, 500, _classified_error_payload(str(exc)))
+                _send_json(self, 500, _classified_error_payload(exc))
             return
         if path != "/transcribe":
             _send_json(self, 404, {"error": "not found"})
@@ -684,7 +710,7 @@ class Handler(BaseHTTPRequestHandler):
             import traceback
 
             traceback.print_exc()
-            _send_json(self, 500, _classified_error_payload(str(exc)))
+            _send_json(self, 500, _classified_error_payload(exc))
 
 
 def _env_float(name: str, default: float) -> float:

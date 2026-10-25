@@ -431,6 +431,24 @@ def _ensure_server_locked() -> str:
     )
 
 
+def _transcribe_error(status: int, body: str) -> RuntimeError:
+    # Only the stable, strict server protocol authorizes cloud fallback. Old
+    # error_code=oom and arbitrary CUDA/OOM diagnostic strings do not qualify.
+    from ibus_voice_ime.asr.qwen_errors import QwenVramError
+
+    message = _humanize_transcribe_error(status, body)
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError):
+        payload = None
+    if (status == 500 and isinstance(payload, dict)
+            and isinstance(payload.get("error"), str) and payload["error"].strip()
+            and isinstance(payload.get("error_code"), str)
+            and payload["error_code"] in {"cuda_oom", "vram_insufficient"}):
+        return QwenVramError(message, payload["error_code"])
+    return RuntimeError(message)
+
+
 def transcribe(wav_path: str) -> str:
     url = ensure_server()
     request_process = _PROCESS
@@ -457,7 +475,7 @@ def transcribe(wav_path: str) -> str:
             body = raw.decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         detail = exc.read(65536).decode("utf-8", errors="replace")
-        raise RuntimeError(_humanize_transcribe_error(exc.code, detail)) from exc
+        raise _transcribe_error(exc.code, detail) from exc
     except (urllib.error.URLError, socket.timeout) as exc:
         # 慢推理触发的读超时（socket.timeout 被 urllib 包成 URLError 或直接抛出）
         # 与“服务崩了”是两回事，混在一条文案里会把排障方向带偏。
