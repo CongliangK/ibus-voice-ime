@@ -1,261 +1,240 @@
-"""Run the real startup shell against fake BWS/engine in a disposable clone."""
+"""Real startup must never invoke BWS or read a BWS token file (Linux, no GPU/API)."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
+import select
 import subprocess
 import sys
 import tempfile
-import time
+import threading
 import unittest
-from unittest import mock
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from ibus_voice_ime.asr import cloud_bws_wrapper as wrapper
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class OptionalBwsStartupTest(unittest.TestCase):
+class NoSecretManagerStartupTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(prefix="no-bws-startup-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name) / "clone with spaces"
+        self.root = Path(self.temp.name) / "repo"
+        self.home = Path(self.temp.name) / "home"
         self.root.mkdir()
+        self.home.mkdir()
         (self.root / "scripts").mkdir()
         (self.root / "src/ibus_voice_ime").mkdir(parents=True)
-        (self.root / ".venv/bin").mkdir(parents=True)
-        (self.root / ".venv/bin/python").symlink_to(sys.executable)
-        for path in ("run-engine.sh", "scripts/env-sanitize.sh", "scripts/env-file-load.sh"):
-            shutil.copy2(ROOT / path, self.root / path)
+        for name in ("run-engine.sh",):
+            shutil.copy2(ROOT / name, self.root / name)
+        for name in ("env-file-load.sh", "env-sanitize.sh", "python-select.sh"):
+            shutil.copy2(ROOT / "scripts" / name, self.root / "scripts" / name)
+        for source in (ROOT / "src/ibus_voice_ime").glob("*.py"):
+            shutil.copy2(source, self.root / "src/ibus_voice_ime" / source.name)
+        for package in ("asr", "text", "memory"):
+            shutil.copytree(ROOT / "src/ibus_voice_ime" / package, self.root / "src/ibus_voice_ime" / package)
+        shutil.copytree(ROOT / "config", self.root / "config")
+        self.events = self.home / "events.jsonl"
+        self.marker = self.home / "bws-invoked"
+        self.config = self.home / "config.json"
+        self.config.write_text(json.dumps({"asr": {"backend": "qwen3-asr", "qwen3": {"cloud_fallback": True}, "siliconflow": {"api_key_secret": "CUSTOM_ASR_SECRET"}}}))
         engine = self.root / "src/ibus_voice_ime/engine.py"
-        engine.write_text('''import json, os, sys, time
+        engine.write_text('''import json, os, signal, sys
 from pathlib import Path
 from ibus_voice_ime.asr.cloud_credentials import _resolve
-try:
-    key, source = _resolve()
-except RuntimeError:
-    key, source = "", "invalid"
-with open(os.environ["EVENTS"], "a") as stream:
-    stream.write(json.dumps({"event":"engine", "source":source, "ready":bool(key)}) + "\\n")
-time.sleep(float(os.environ.get("ENGINE_SLEEP", "0")))
+key, source = _resolve()
+if os.environ.get("ENGINE_FALLBACK_WAV"):
+    from unittest.mock import patch
+    from ibus_voice_ime.asr import voice, qwen_asr_runtime
+    from ibus_voice_ime.asr.qwen_errors import QwenVramError
+    with patch.object(qwen_asr_runtime, "transcribe", side_effect=[QwenVramError("preflight", "vram_insufficient"), "local recovered"]) as local:
+        assert voice._transcribe_with_qwen_asr(os.environ["ENGINE_FALLBACK_WAV"]) == "cloud"
+        assert voice._transcribe_with_qwen_asr(os.environ["ENGINE_FALLBACK_WAV"]) == "local recovered"
+        assert local.call_count == 2
+with Path(os.environ["EVENTS"]).open("a") as stream:
+    stream.write(json.dumps({"event": "engine", "ready": bool(key), "source": source,
+        "mimo": bool(os.environ.get("VOICE_IME_MIMO_API_KEY")),
+        "volc": bool(os.environ.get("VOICE_IME_VOLC_API_KEY")), "args": sys.argv[1:], "pid": os.getpid()}) + "\\n")
+if os.environ.get("ENGINE_READY_FD"):
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(17))
+    os.write(int(os.environ["ENGINE_READY_FD"]), b"ready")
+    signal.pause()
 sys.exit(int(os.environ.get("ENGINE_EXIT", "0")))
 ''')
-        bws = self.root / "scripts/bws"
-        bws.write_text('''#!/usr/bin/python3
-import json, os, signal, subprocess, sys
-from pathlib import Path
-with open(os.environ["EVENTS"], "a") as stream:
-    stream.write(json.dumps({"event": "bws"}) + "\\n")
-# Record argv (never secret values) to assert both command boundaries.
-Path(os.environ["BWS_ARGV"]).write_text(json.dumps(sys.argv))
-if os.environ.get("BWS_HANG") == "1":
-    Path(os.environ["BWS_PID"]).write_text(str(os.getpid()))
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    signal.pause()
-if os.environ.get("BWS_FAIL") == "1":
-    print("fake-bws-secret fake-bws-token", file=sys.stderr)
-    raise SystemExit(44)
-os.environ["CUSTOM_ASR_SECRET"] = "fake-bws-secret"
-if os.environ.get("BWS_DESCENDANT") == "1":
-    child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
-    Path(os.environ["BWS_PID"]).write_text(str(child.pid))
-if os.environ.get("BWS_BAD_JSON") == "1":
-    print("fake-bws-secret not valid JSON")
-    raise SystemExit(0)
-os.execvp("bash", ["bash", "-c", sys.argv[-1]])
-''')
-        bws.chmod(0o755)
-        self.home = Path(self.temp.name) / "home"
-        self.home.mkdir()
-        self.bws_env = self.home / "bws.env"
-        self.bws_env.write_text("BWS_ACCESS_TOKEN=fake-bws-token\nVOICE_IME_BWS_PROJECT_ID=fake-project\n")
-        self.events = self.home / "events.jsonl"
+        canary = self.root / "scripts/bws"
+        canary.write_text('#!/bin/sh\nprintf called > "$BWS_MARKER"\nexit 99\n')
+        canary.chmod(0o755)
+        # Both old override paths and the old implicit default must stay untouched.
+        self.tokens = [self.home / "voice-bws.env", self.home / "pi-bws.env", self.home / ".config/pi-secrets/bws.env"]
+        for token in self.tokens:
+            token.parent.mkdir(parents=True, exist_ok=True)
+            token.write_text('BWS_ACCESS_TOKEN=fake-token-do-not-read\nVOICE_IME_BWS_PROJECT_ID=fake-project\nprintf sourced > "$BWS_MARKER"\n')
         self.env = {
-            "PATH": str(self.root / "scripts") + ":" + os.defpath,
-            "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / "xdg"),
-            "XDG_DATA_HOME": str(self.home / "data"), "XDG_CACHE_HOME": str(self.home / "cache"),
-            "PYTHONPATH": str(ROOT / "src"), "PYTHONDONTWRITEBYTECODE": "1",
-            "VOICE_IME_CONFIG": str(self.home / "config.json"),
-            "VOICE_IME_BWS_ENV_FILE": str(self.bws_env),
-            "VOICE_IME_ASR_BACKEND": "qwen3-asr", "VOICE_IME_QWEN_ASR_CLOUD_FALLBACK": "1",
-            "VOICE_IME_SILICONFLOW_API_KEY_SECRET": "CUSTOM_ASR_SECRET",
-            "EVENTS": str(self.events),
-            "BWS_ARGV": str(self.home / "bws-argv.json"),
-            "BWS_PID": str(self.home / "bws.pid"),
-            "VOICE_IME_OPTIONAL_BWS_TIMEOUT": "0.3",
+            "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"),
+            "PATH": f"{self.root / 'scripts'}:/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1",
+            "VOICE_IME_CONFIG": str(self.config), "EVENTS": str(self.events),
+            "BWS_MARKER": str(self.marker), "VOICE_IME_SIDECAR_PREWARM": "0",
         }
+        self.assertIsNone(shutil.which("bws", path="/usr/bin:/bin"))
+        self.assertEqual(shutil.which("bws", path=self.env["PATH"]), str(canary))
+        # IN_OPEN|IN_ACCESS observes a safe-parser read too, not just shell sourcing.
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.watch = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.watch < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        self.addCleanup(os.close, self.watch)
+        for token in self.tokens:
+            self.assertGreaterEqual(self.libc.inotify_add_watch(self.watch, os.fsencode(token), 0x21), 0)
 
-    def run_engine(self, **env):
-        self.events.write_text("")
-        started = time.monotonic()
-        result = subprocess.run(["bash", str(self.root / "run-engine.sh")], env=dict(self.env, **env), text=True, capture_output=True, timeout=10)
-        self.elapsed = time.monotonic() - started
+    def run_engine(self, overrides=None, *, expected_ready=False, expected_source="none", args=(), expected_exit=0):
+        before = self.config.read_bytes()
+        result = subprocess.run(["bash", str(self.root / "run-engine.sh"), *args], env=dict(self.env, **(overrides or {})), stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, expected_exit, result.stderr.decode(errors="replace"))
         events = [json.loads(line) for line in self.events.read_text().splitlines()]
-        log = (self.home / ".local/share/ibus-voice-ime/engine.log").read_text()
-        argv = self.home / "bws-argv.json"
-        captured = log + result.stdout + result.stderr + self.events.read_text()
-        if argv.exists():
-            captured += argv.read_text()
-        for key in ("fake-bws-secret", "fake-explicit-key", "fake-bws-token"):
-            self.assertNotIn(key, captured)
-        self.assertEqual(sum(event["event"] == "engine" for event in events), 1)
-        return result.returncode, events
+        self.assertEqual(len(events), 1, "engine must execute exactly once")
+        self.assertEqual(events[0]["ready"], expected_ready)
+        self.assertEqual(events[0]["source"], expected_source)
+        self.assertEqual(events[0]["args"], list(args))
+        self.assertFalse(self.marker.exists(), "startup invoked the canary BWS")
+        with self.assertRaises(BlockingIOError, msg="startup opened/read a token file"):
+            os.read(self.watch, 8192)
+        self.assertEqual(self.config.read_bytes(), before)
+        logs = b"".join(p.read_bytes() for p in (self.home / ".local/share/ibus-voice-ime").glob("*.log"))
+        output = logs + result.stdout + result.stderr
+        for secret in (b"fake-token-do-not-read", b"fake-explicit-key", b"fake-custom-key", b"fake-private-key"):
+            self.assertNotIn(secret, output)
+        self.events.unlink()
+        return events[0]
 
-    def test_optional_bws_failure_keeps_local_engine_available(self):
-        code, events = self.run_engine(BWS_FAIL="1")
-        self.assertEqual(code, 0)
-        self.assertEqual(events, [{"event": "bws"}, {"event": "engine", "source": "none", "ready": False}])
+    def test_qwen_fallback_enabled_without_key_never_reads_any_token_path(self):
+        for overrides in ({}, {"VOICE_IME_BWS_ENV_FILE": str(self.tokens[0])}, {"PI_BWS_ENV_FILE": str(self.tokens[1])}):
+            with self.subTest(overrides=overrides):
+                self.run_engine(overrides, args=("--fake", "two words"))
 
-    def test_custom_injected_secret_resolves_without_shell_aliasing(self):
-        code, events = self.run_engine()
-        self.assertEqual(code, 0)
-        self.assertEqual(events, [{"event": "bws"}, {"event": "engine", "source": "secret_env", "ready": True}])
+    def test_qwen_explicit_and_custom_alias_keys_do_not_invoke_bws(self):
+        for env, source in (({"VOICE_IME_SILICONFLOW_API_KEY": "fake-explicit-key"}, "env"), ({"CUSTOM_ASR_SECRET": "fake-custom-key"}, "secret_env")):
+            with self.subTest(source=source):
+                self.run_engine(env, expected_ready=True, expected_source=source)
 
-    def test_engine_failure_is_not_restarted(self):
-        code, events = self.run_engine(ENGINE_EXIT="7")
-        self.assertEqual(code, 7)
-        self.assertEqual(len([event for event in events if event["event"] == "engine"]), 1)
+    def test_private_siliconflow_key_remains_available_without_bws(self):
+        private = self.home / ".config/ibus-voice-ime/asr-secrets.json"
+        private.parent.mkdir(parents=True)
+        private.write_text('{"version":1,"siliconflow":{"api_key":"fake-private-key"}}')
+        private.chmod(0o600)
+        self.run_engine(expected_ready=True, expected_source="file")
 
-    def test_explicit_key_bypasses_bws(self):
-        code, events = self.run_engine(VOICE_IME_SILICONFLOW_API_KEY="fake-explicit-key")
-        self.assertEqual(code, 0)
-        self.assertEqual(events, [{"event": "engine", "source": "env", "ready": True}])
+    def test_main_cloud_backends_do_not_require_bws_and_keep_aliases(self):
+        for backend, key, field in (("mimo-cloud-asr", "XIAOMI_TOKEN_PLAN_CN_API_KEY", "mimo"), ("volc-bigmodel-asr", "VOLC_BIGMODEL_ASR_API_KEY", "volc"), ("siliconflow-asr", "CUSTOM_ASR_SECRET", None)):
+            with self.subTest(backend=backend):
+                overrides = {"VOICE_IME_ASR_BACKEND": backend}
+                self.run_engine(overrides)
+                overrides[key] = "fake-custom-key"
+                event = self.run_engine(overrides, expected_ready=field is None, expected_source="secret_env" if field is None else "none")
+                if field:
+                    self.assertTrue(event[field], "already-exported alias must still reach its cloud consumer")
 
-    def test_fallback_disabled_does_not_attempt_bws(self):
-        code, events = self.run_engine(VOICE_IME_QWEN_ASR_CLOUD_FALLBACK="0")
-        self.assertEqual(code, 0)
-        self.assertEqual(events, [{"event": "engine", "source": "none", "ready": False}])
+    def test_env_and_private_keys_allow_one_real_loopback_upload_then_local_again(self):
+        received = []
 
-    def test_hung_bws_is_killed_and_reaped_before_local_start(self):
-        code, events = self.run_engine(BWS_HANG="1")
-        self.assertEqual(code, 0)
-        self.assertEqual(events[-1], {"event": "engine", "source": "none", "ready": False})
-        self.assertLess(self.elapsed, 3)
-        pid = int((self.home / "bws.pid").read_text())
-        self.assertFalse(Path(f"/proc/{pid}").exists(), "BWS child must be waited, not left as a zombie")
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append((self.headers.get("Authorization"), self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"text":"cloud"}')
 
-    def test_cancelling_credential_stage_reaps_bws_without_launching_engine(self):
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            with self.subTest(signal=sig):
-                self.events.write_text("")
-                pid_path = self.home / "bws.pid"
-                pid_path.unlink(missing_ok=True)
-                proc = subprocess.Popen(
-                    ["bash", str(self.root / "run-engine.sh")],
-                    env=dict(self.env, BWS_HANG="1", VOICE_IME_OPTIONAL_BWS_TIMEOUT="5"),
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                )
-                bws_pid = None
-                try:
-                    deadline = time.monotonic() + 3
-                    while not pid_path.exists() and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                    self.assertTrue(pid_path.exists(), "fake BWS must reach the credential stage")
-                    bws_pid = int(pid_path.read_text())
-                    proc.send_signal(sig)
-                    out, err = proc.communicate(timeout=3)
-                    self.assertEqual(proc.returncode, 128 + sig)
-                    self.assertFalse(Path(f"/proc/{bws_pid}").exists(), "cancelled BWS must be reaped")
-                    events = [json.loads(line) for line in self.events.read_text().splitlines()]
-                    self.assertEqual(events, [{"event": "bws"}])
-                    for secret in ("fake-bws-secret", "fake-bws-token"):
-                        self.assertNotIn(secret, out + err)
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                    proc.communicate(timeout=3)
-                    if bws_pid is not None:
-                        try:
-                            os.killpg(bws_pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
+            def log_message(self, *_args):
+                pass
 
-    def test_hung_exporter_descendant_does_not_keep_pipe_or_local_start_blocked(self):
-        code, events = self.run_engine(BWS_DESCENDANT="1")
-        self.assertEqual(code, 0)
-        self.assertEqual(events[-1]["event"], "engine")
-        self.assertLess(self.elapsed, 3)
-        pid = int((self.home / "bws.pid").read_text())
-        stat = Path(f"/proc/{pid}/stat")
-        self.assertTrue(not stat.exists() or stat.read_text().split(") ", 1)[1].startswith("Z"), "descendant must not remain running")
+        audio = self.home / "fake.wav"
+        with wave.open(str(audio), "wb") as recording:
+            recording.setnchannels(1)
+            recording.setsampwidth(2)
+            recording.setframerate(16000)
+            recording.writeframes(b"\x00\x00" * 1600)
+        http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for source in ("env", "file"):
+                with self.subTest(source=source):
+                    overrides = {
+                        "ENGINE_FALLBACK_WAV": str(audio),
+                        "VOICE_IME_SILICONFLOW_BASE_URL": f"http://127.0.0.1:{http.server_port}/v1",
+                    }
+                    if source == "env":
+                        overrides["VOICE_IME_SILICONFLOW_API_KEY"] = "fake-explicit-key"
+                    else:
+                        private = self.home / ".config/ibus-voice-ime/asr-secrets.json"
+                        private.parent.mkdir(parents=True)
+                        private.write_text('{"version":1,"siliconflow":{"api_key":"fake-private-key"}}')
+                        private.chmod(0o600)
+                    before = len(received)
+                    self.run_engine(overrides, expected_ready=True, expected_source=source)
+                    self.assertEqual(len(received), before + 1)
+                    self.assertEqual(received[-1][0], "Bearer " + ("fake-explicit-key" if source == "env" else "fake-private-key"))
+                    self.assertIn(audio.read_bytes(), received[-1][1])
+        finally:
+            http.shutdown()
+            http.server_close()
+            thread.join(timeout=2)
 
-    def test_bad_credential_output_is_silent_local_fallback(self):
-        code, events = self.run_engine(BWS_BAD_JSON="1")
-        self.assertEqual(code, 0)
-        self.assertEqual(events[-1], {"event": "engine", "source": "none", "ready": False})
+    def test_engine_failure_exit_and_arguments_propagate_without_retry(self):
+        self.run_engine({"ENGINE_EXIT": "23"}, expected_exit=23, args=("--fake", "two words", "$(not-shell)"))
 
-    def test_long_lived_engine_outlasts_credential_budget_and_propagates_exit(self):
-        for credentials in ({}, {"BWS_FAIL": "1"}, {"BWS_HANG": "1"}):
-            with self.subTest(credentials=credentials):
-                code, events = self.run_engine(ENGINE_SLEEP="0.8", ENGINE_EXIT="9", **credentials)
-                self.assertEqual(code, 9)
-                self.assertGreater(self.elapsed, 0.8)
-                self.assertLess(self.elapsed, 3)
-                self.assertEqual(len(events), 2)
+    def test_long_lived_engine_executes_once_and_handles_signal_without_wrapper(self):
+        read_fd, write_fd = os.pipe()
+        process = None
+        before = self.config.read_bytes()
+        try:
+            process = subprocess.Popen(
+                ["bash", str(self.root / "run-engine.sh"), "--long-lived"],
+                env=dict(self.env, ENGINE_READY_FD=str(write_fd)),
+                pass_fds=(write_fd,), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            os.close(write_fd)
+            write_fd = None
+            self.assertTrue(select.select([read_fd], [], [], 10)[0], "engine must become ready")
+            self.assertEqual(os.read(read_fd, 5), b"ready")
+            self.assertIsNone(process.poll(), "engine must remain alive after startup")
+            events = [json.loads(line) for line in self.events.read_text().splitlines()]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["pid"], process.pid, "shell must exec engine, not wrap it")
+            self.assertEqual(events[0]["args"], ["--long-lived"])
+            process.send_signal(signal.SIGTERM)
+            process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 17)
+            self.assertEqual(len(self.events.read_text().splitlines()), 1)
+            self.assertFalse(self.marker.exists())
+            with self.assertRaises(BlockingIOError):
+                os.read(self.watch, 8192)
+            self.assertEqual(self.config.read_bytes(), before)
+        finally:
+            os.close(read_fd)
+            if write_fd is not None:
+                os.close(write_fd)
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=5)
 
-    def test_shell_env_authorization_uses_strict_runtime_policy(self):
-        (self.home / "config.json").write_text('{"asr":{"qwen3":{"cloud_fallback":true}}}')
-        for value in ("", "garbage", "2", "enabled", "false", "1", " True ", "YES", "on"):
-            with self.subTest(value=value):
-                code, events = self.run_engine(VOICE_IME_QWEN_ASR_CLOUD_FALLBACK=value)
-                self.assertEqual(code, 0)
-                expected = value.strip().lower() in {"1", "true", "yes", "on"}
-                self.assertEqual(any(event["event"] == "bws" for event in events), expected)
-
-    def test_shell_json_authorization_only_accepts_true(self):
-        self.env.pop("VOICE_IME_QWEN_ASR_CLOUD_FALLBACK")
-        for value in (None, "true", "garbage", 1, [], {"enabled": True}, False, True):
-            with self.subTest(value=value):
-                (self.home / "config.json").write_text(json.dumps({"asr": {"qwen3": {"cloud_fallback": value}}}))
-                code, events = self.run_engine()
-                self.assertEqual(code, 0)
-                self.assertEqual(any(event["event"] == "bws" for event in events), value is True)
-
-    def test_untrusted_secret_name_is_not_executed(self):
-        marker = self.home / "injection-was-executed"
-        code, events = self.run_engine(VOICE_IME_SILICONFLOW_API_KEY_SECRET=f"$(touch {marker})")
-        self.assertEqual(code, 0)
-        self.assertFalse(marker.exists())
-        self.assertEqual(events[-1], {"event": "engine", "source": "invalid", "ready": False})
-
-
-class CredentialBudgetTest(unittest.TestCase):
-    def test_timeout_is_finite_small_and_configurable(self):
-        for raw, expected in (("", 2), ("garbage", 2), ("nan", 2), ("inf", 2), ("0", 2), ("-1", 2), ("11", 2), ("0.1", 0.1), ("3", 3), ("10", 10)):
-            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"VOICE_IME_OPTIONAL_BWS_TIMEOUT": raw}):
-                self.assertEqual(wrapper.credential_timeout(), expected)
-        with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(wrapper.credential_timeout(), 2)
-
-    def test_credential_signal_handlers_are_restored_before_engine_exec(self):
-        before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
-        for timeout in (False, True):
-            with self.subTest(timeout=timeout):
-                proc = mock.Mock(pid=123456, returncode=0)
-                proc.communicate.side_effect = (
-                    [subprocess.TimeoutExpired("fake-bws", 0.1), (b"", None)]
-                    if timeout else [(b'"fake-bws-secret"', None), (b"", None)]
-                )
-
-                def execute(*_args):
-                    self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
-                    raise SystemExit(0)
-
-                with mock.patch.dict(os.environ, {}), mock.patch.object(wrapper.subprocess, "Popen", return_value=proc), mock.patch.object(wrapper.os, "killpg") as kill_group, mock.patch.object(wrapper.os, "execv", side_effect=execute), mock.patch.object(wrapper.config, "env_str", return_value="TEST_SECRET"):
-                    with self.assertRaises(SystemExit):
-                        wrapper.main(["project", "/fake/python", "/fake/engine"])
-                    kill_group.assert_called_once_with(123456, signal.SIGKILL)
-                    self.assertEqual(proc.communicate.call_count, 2)
-
-    def test_missing_bws_is_best_effort_and_engine_executes_once(self):
-        with mock.patch.object(wrapper.subprocess, "Popen", side_effect=FileNotFoundError), mock.patch.object(wrapper.os, "execv", side_effect=SystemExit(0)) as execute, mock.patch.object(wrapper.config, "env_str", return_value="SILICONFLOW_API_KEY"):
-            with self.assertRaises(SystemExit):
-                wrapper.main(["project", "/fake/python", "/fake/engine", "arg"])
-            execute.assert_called_once_with("/fake/python", ["/fake/python", "/fake/engine", "arg"])
+    def test_no_bws_binary_or_token_file_is_also_valid(self):
+        # All paths are fixture-owned, fixed absolute paths verified before deletion.
+        canary = self.root / "scripts/bws"
+        self.assertEqual(canary.resolve().parent, (self.root / "scripts").resolve())
+        canary.unlink()
+        for token in self.tokens:
+            self.assertTrue(token.resolve().is_relative_to(self.home.resolve()))
+            token.unlink()
+        # inotify emits IN_IGNORED when a watched file is deleted; drain that
+        # fixture action before observing the startup itself.
+        os.read(self.watch, 8192)
+        self.run_engine()
 
 
 if __name__ == "__main__":

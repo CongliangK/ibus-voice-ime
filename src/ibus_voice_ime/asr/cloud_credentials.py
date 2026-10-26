@@ -157,7 +157,7 @@ def resolve_siliconflow_api_key() -> str:
     """Explicit aliases > configured injected environment secret > private file.
 
     Return '' if unconfigured; raise CredentialError for invalid/unsafe data.
-    Never fetch BWS or access the network here; run-engine handles injection.
+    Only read inherited environment/private credentials; never fetch or access the network.
     """
     return _resolve()[0]
 

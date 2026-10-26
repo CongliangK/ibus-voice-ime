@@ -27,8 +27,8 @@ esac
 # 统一 JSON 配置时代：渠道与后端设置写入 ~/.config/ibus-voice-ime/config.json
 # （asr.backend 是渠道唯一事实源）；environment.d 的渠道行只删不写回，
 # systemd 用户管理器里的渠道键一律 unset，防止残留 env 压过 config.json。
-# API Key 只由 bws 运行时注入；config 里持久化的仅是密钥名
-# （asr.mimo_cloud.api_key_secret），不是密钥本身。
+# Keys come from explicit environment variables (SiliconFlow also supports its
+# private 0600 credential file). Persist only the environment alias name.
 PYTHON="$ROOT_DIR/.venv/bin/python"
 if [[ ! -x "$PYTHON" ]]; then
   PYTHON="$(command -v python3)"
@@ -37,22 +37,18 @@ export PYTHONPATH="$ROOT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 cfg() { "$PYTHON" -m ibus_voice_ime.config "$@"; }
 
 API_KEY="${VOICE_IME_MIMO_API_KEY:-${MIMO_API_KEY:-}}"
-USE_BWS_KEY=0
-BWS_ENV_FILE="${VOICE_IME_BWS_ENV_FILE:-${PI_BWS_ENV_FILE:-$HOME/.config/pi-secrets/bws.env}}"
-BWS_SECRET_NAME="${VOICE_IME_MIMO_API_KEY_SECRET:-XIAOMI_TOKEN_PLAN_CN_API_KEY}"
-if [[ -z "$API_KEY" && -r "$BWS_ENV_FILE" && -x "$ROOT_DIR/run-engine.sh" && $(command -v bws 2>/dev/null || true) ]]; then
-  USE_BWS_KEY=1
-elif [[ -z "$API_KEY" && -t 0 ]]; then
+SECRET_NAME="${VOICE_IME_MIMO_API_KEY_SECRET:-$(cfg get asr.mimo_cloud.api_key_secret 2>/dev/null || echo XIAOMI_TOKEN_PLAN_CN_API_KEY)}"
+if [[ -z "$API_KEY" && "$SECRET_NAME" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+  API_KEY="${!SECRET_NAME:-}"
+fi
+if [[ -z "$API_KEY" && -t 0 ]]; then
   read -rsp "请输入 MiMo Token Plan/API Key（tp-... 或 sk-...）：" API_KEY
   echo
 fi
-if [[ -z "$API_KEY" && "$USE_BWS_KEY" != "1" ]]; then
+if [[ -z "$API_KEY" ]]; then
   cat >&2 <<'EOF_ERR'
-未提供 MiMo API Key，也没有找到可用的 Bitwarden Secrets Manager 配置。
-请用以下任一方式运行：
+未提供可用 API Key。请显式设置环境变量后运行：
   VOICE_IME_MIMO_API_KEY='tp-xxxxx' ./scripts/switch-mimo-cloud-asr.sh cn
-  MIMO_API_KEY='tp-xxxxx' ./scripts/switch-mimo-cloud-asr.sh cn
-或配置 ~/.config/pi-secrets/bws.env，并在项目中保存 XIAOMI_TOKEN_PLAN_CN_API_KEY。
 EOF_ERR
   exit 1
 fi
@@ -119,8 +115,8 @@ cfg set asr.mimo_cloud.model "$MODEL"
 cfg set asr.mimo_cloud.language "$LANGUAGE"
 cfg set asr.mimo_cloud.auth_header "$AUTH_HEADER"
 cfg set asr.mimo_cloud.timeout "$TIMEOUT"
-# 密钥名（不是密钥本身）迁入 config；BWS 运行时按该名字注入原始 Key。
-cfg set asr.mimo_cloud.api_key_secret "$BWS_SECRET_NAME"
+# 只保存已注入环境的别名，不执行秘密管理器、不持久化密钥。
+cfg set asr.mimo_cloud.api_key_secret "$SECRET_NAME"
 
 # environment.d 渠道行只删不写回；systemctl 用户环境同步 unset。
 mkdir -p "$(dirname "$ENV_FILE")"
@@ -131,19 +127,12 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 chmod 600 "$ENV_FILE" 2>/dev/null || true
 systemctl --user unset-environment "${CHANNEL_ENV_KEYS[@]}" 2>/dev/null || true
-if [[ "$USE_BWS_KEY" != "1" ]]; then
-  echo "提示：手动提供的 API Key 只注入当前运行环境，不写入任何文件；建议配置 bws/$BWS_SECRET_NAME。"
-fi
+echo "提示：环境 API Key 仅透传本次运行，不写入普通配置；后续会话需自行提供。"
 
 pkill -f 'python.*[m]imo_asr_server\.py' 2>/dev/null || true
 pkill -f 'python.*[q]wen_asr_server\.py' 2>/dev/null || true
-if [[ "$USE_BWS_KEY" == "1" ]]; then
-  unset VOICE_IME_MIMO_API_KEY MIMO_API_KEY
-else
-  # 手动提供的 Key 只注入本次 spawn 的 ibus-daemon（下方前缀）；
-  # 不写入 systemd 用户管理器，避免明文 Key 对整个用户会话可见。
-  export VOICE_IME_MIMO_API_KEY="$API_KEY"
-fi
+# 不把明文 Key 写入 systemd 用户管理器。
+export VOICE_IME_MIMO_API_KEY="$API_KEY"
 COMPONENT_DIR="$HOME/.local/share/ibus/component"
 IBUS_COMPONENT_PATH_VALUE="$COMPONENT_DIR:/usr/share/ibus/component"
 # 渠道/后端设置已入 config.json，由 run-engine.sh 进程内读取；这里只透传
@@ -167,9 +156,5 @@ VOICE_IME_LLM_MODEL="${VOICE_IME_SWITCH_LLM_MODEL:-qwen3.5-0.8b}" \
 # 激活语义见 scripts/activate-voice-engine.sh（GNOME 输入源注册即可用，重试后降级判定）
 "$(dirname "$0")/activate-voice-engine.sh" || true
 
-if [[ "$USE_BWS_KEY" == "1" ]]; then
-  echo "已切换到 MiMo 云端 ASR：$MODEL @ $BASE_URL（API Key 由 bws/$BWS_SECRET_NAME 运行时注入，不写入任何文件）"
-else
-  echo "已切换到 MiMo 云端 ASR：$MODEL @ $BASE_URL"
-fi
+echo "已切换到 MiMo 云端 ASR：$MODEL @ $BASE_URL"
 echo "配置已写入 config.json：$CONFIG_JSON"

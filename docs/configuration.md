@@ -14,7 +14,7 @@
 ```text
 配置解析顺序（高 → 低）
 │
-├─ 1. 进程环境变量 VOICE_IME_*        ← 救援值 / BWS 注入 / 临时调试；
+├─ 1. 进程环境变量 VOICE_IME_*        ← 救援值 / 已注入环境密钥 / 临时调试；
 │                                       完整兼容 env-only 时代的行为
 │
 ├─ 2. 用户配置 ~/.config/ibus-voice-ime/config.json
@@ -31,7 +31,7 @@
 要点：
 
 - **环境变量仍然最高优先**——临时覆盖（`VOICE_IME_ASR_BACKEND=siliconflow-asr …`）
-  永远有效，这也是 BWS 密钥注入的通道；
+  永远有效，这也是外部已注入环境密钥的通道（输入法不调用秘密管理器）；
 - 用户 `config.json` 是**稀疏覆盖**：只写想改的键，删掉某键即回落默认值，
   兄弟键/兄弟组不受影响（深合并语义）；
 - `defaults.json` 里值为 `null` 的叶子（如 `llm.temperature`、`recording.max_seconds`）
@@ -49,9 +49,10 @@
 `config.py` 与 `defaults.json` 之间还有一张双向锁（ENV_MAP ↔ 叶子集合，
 见 `tests/test_config.py`）保证文档表不漂移。
 
-**普通配置与秘密分离**：向导结果 JSON 和普通 `config.json` 绝不存 API Key；其中只有开关、模型等非秘密字段与 BWS **密钥名**（`asr.*.api_key_secret`）。
+**普通配置与秘密分离**：向导结果 JSON 和普通 `config.json` 绝不存 API Key；其中只有开关、模型等非秘密字段与已注入的环境**别名**（`asr.*.api_key_secret`）。
 - LLM：`python3 scripts/configure-llm-cloud.py` 直接通过 `/dev/tty` 询问地址、模型、预算，以 getpass 隐藏密钥；原子写入 `${XDG_CONFIG_HOME:-~/.config}/ibus-voice-ime/llm.json`（0600；`VOICE_IME_LLM_CONFIG` 覆盖）。
-- SiliconFlow：优先已有环境变量别名 / BWS 注入的环境密钥，再用私有 `${XDG_CONFIG_HOME:-~/.config}/ibus-voice-ime/asr-secrets.json`（0600；`VOICE_IME_ASR_SECRETS_CONFIG` 覆盖；结构 `version: 1, siliconflow: {api_key: …}`）。`PYTHONPATH=src python3 -m ibus_voice_ime.asr.cloud_credentials siliconflow configure` 隐藏录入，已有 key 回车保持；`siliconflow status` 仅报告状态与来源，不输出密钥。就绪状态不代表联网验证或账单/配额可用。
+- SiliconFlow：优先显式环境变量 / 已注入的环境别名，再用私有 `${XDG_CONFIG_HOME:-~/.config}/ibus-voice-ime/asr-secrets.json`（0600；`VOICE_IME_ASR_SECRETS_CONFIG` 覆盖；结构 `version: 1, siliconflow: {api_key: …}`）。`PYTHONPATH=src python3 -m ibus_voice_ime.asr.cloud_credentials siliconflow configure` 隐藏录入，已有 key 回车保持；`siliconflow status` 仅报告状态与来源，不输出密钥。就绪状态不代表联网验证或账单/配额可用。
+- 安装、启动和识别链路不执行 BWS/Bitwarden，也不读取其 token 文件；保留 `asr.*.api_key_secret` 仅兼容已经导出的环境别名。MiMo/火山须自行提供环境密钥；本地 Qwen 没有云凭据仍正常启动。
 
 安装向导只记录可选布尔 `llm_configure`（默认 false）和 `qwen_cloud_fallback`（缺省保持已有值），以及可选 `siliconflow_model`（对应 `asr.siliconflow.model`）。`llm_configure=true` 只请求详配；旧 `postprocess` bool/null 继续兼容：已有文件时用户选择的 bool 在 helper 后由应用器更新 enabled，新文件的 null 则采用 helper 默认值。详配保留已有 enabled，不表示自动启用。正常交互安装在确认之后、应用配置之前才调用 helper，失败/取消不继续安装。`--defaults` / `--yes` / `--non-interactive`、prepare-only、reconfigure 不新增秘密交互；dry-run 不调用 helper、不索要或使用密钥、不写秘密文件或联网，保留旧向导对已有 llm.json 的只读合法性/开关预览。
 
@@ -155,11 +156,11 @@ PYTHONPATH=src python3 -m ibus_voice_ime.config set asr.prompts.whisper_punctuat
 | `asr.command` | `""`（空） | `VOICE_IME_ASR_CMD` | 自定义 STT 命令（`{wav}` 占位），stdout 即识别文本 |
 | `asr.sidecar_max_body_bytes` | `1048576` | `VOICE_IME_ASR_SIDECAR_MAX_BODY_BYTES` | sidecar HTTP 请求体上限（字节） |
 | `asr.qwen3.enabled` | `false` | `VOICE_IME_QWEN_ASR` | 本地 Qwen3-ASR sidecar |
+| `asr.qwen3.cloud_fallback` | `false` | `VOICE_IME_QWEN_ASR_CLOUD_FALLBACK` | 本地 Qwen3-ASR sidecar |
 | `asr.qwen3.host` | `"127.0.0.1"` | `VOICE_IME_QWEN_ASR_HOST` | 本地 Qwen3-ASR sidecar |
 | `asr.qwen3.port` | `18081` | `VOICE_IME_QWEN_ASR_PORT` | 本地 Qwen3-ASR sidecar |
 | `asr.qwen3.python` | `""`（空） | `VOICE_IME_QWEN_ASR_PYTHON` | sidecar 专用 venv 的 python 路径（switch 脚本自动写入） |
 | `asr.qwen3.model` | `"1.7b"` | `VOICE_IME_QWEN_ASR_MODEL` | 本地 Qwen3-ASR 档位：0.6b / 1.7b |
-| `asr.qwen3.cloud_fallback` | `false` | `VOICE_IME_QWEN_ASR_CLOUD_FALLBACK` | 显式同意后，仅 CUDA 显存不足时当次上传硅基流动；保持本地主渠道，可能计费 |
 | `asr.qwen3.model_path` | `""`（空） | `VOICE_IME_QWEN_ASR_MODEL_PATH` | 本地 Qwen3-ASR sidecar |
 | `asr.qwen3.language` | `null`（动态默认/回退调用点） | `VOICE_IME_QWEN_ASR_LANGUAGE` | 本地 Qwen3-ASR sidecar |
 | `asr.qwen3.dtype` | `"bfloat16"` | `VOICE_IME_QWEN_ASR_DTYPE` | 本地 Qwen3-ASR sidecar |
@@ -197,7 +198,7 @@ PYTHONPATH=src python3 -m ibus_voice_ime.config set asr.prompts.whisper_punctuat
 | `asr.mimo_cloud.auth_header` | `"api-key"` | `VOICE_IME_MIMO_CLOUD_AUTH_HEADER` | MiMo 云端 ASR / Token Plan |
 | `asr.mimo_cloud.timeout` | `120` | `VOICE_IME_MIMO_CLOUD_ASR_TIMEOUT` | MiMo 云端 ASR / Token Plan |
 | `asr.mimo_cloud.max_data_mb` | `10` | `VOICE_IME_MIMO_CLOUD_ASR_MAX_DATA_MB` | MiMo 云端 ASR / Token Plan |
-| `asr.mimo_cloud.api_key_secret` | `"XIAOMI_TOKEN_PLAN_CN_API_KEY"` | `VOICE_IME_MIMO_API_KEY_SECRET` | BWS 密钥名（不是密钥本体）；run-engine.sh 按名注入 |
+| `asr.mimo_cloud.api_key_secret` | `"XIAOMI_TOKEN_PLAN_CN_API_KEY"` | `VOICE_IME_MIMO_API_KEY_SECRET` | 已导出的环境别名（不是密钥本体）；不调用秘密管理器 |
 | `asr.volc.enabled` | `false` | `VOICE_IME_VOLC_BIGMODEL_ASR` | 火山引擎豆包 bigmodel ASR |
 | `asr.volc.base_url` | `null`（动态默认/回退调用点） | `VOICE_IME_VOLC_BIGMODEL_BASE_URL` | 火山引擎豆包 bigmodel ASR |
 | `asr.volc.resource_id` | `"volc.bigasr.auc_turbo"` | `VOICE_IME_VOLC_BIGMODEL_RESOURCE_ID` | 火山引擎豆包 bigmodel ASR |
@@ -216,13 +217,13 @@ PYTHONPATH=src python3 -m ibus_voice_ime.config set asr.prompts.whisper_punctuat
 | `asr.volc.poll_interval` | `1.0` | `VOICE_IME_VOLC_BIGMODEL_POLL_INTERVAL` | 火山引擎豆包 bigmodel ASR |
 | `asr.volc.total_timeout` | `120` | `VOICE_IME_VOLC_BIGMODEL_TOTAL_TIMEOUT` | 火山引擎豆包 bigmodel ASR |
 | `asr.volc.max_data_mb` | `25` | `VOICE_IME_VOLC_BIGMODEL_MAX_DATA_MB` | 火山引擎豆包 bigmodel ASR |
-| `asr.volc.api_key_secret` | `"VOLC_BIGMODEL_ASR_API_KEY"` | `VOICE_IME_VOLC_API_KEY_SECRET` | BWS 密钥名（不是密钥本体）；run-engine.sh 按名注入 |
+| `asr.volc.api_key_secret` | `"VOLC_BIGMODEL_ASR_API_KEY"` | `VOICE_IME_VOLC_API_KEY_SECRET` | 已导出的环境别名（不是密钥本体）；不调用秘密管理器 |
 | `asr.siliconflow.enabled` | `false` | `VOICE_IME_SILICONFLOW_ASR` | 硅基流动 SiliconFlow ASR（Beta） |
 | `asr.siliconflow.base_url` | `null`（动态默认/回退调用点） | `VOICE_IME_SILICONFLOW_BASE_URL` | 硅基流动 SiliconFlow ASR（Beta） |
 | `asr.siliconflow.model` | `null`（动态默认/回退调用点） | `VOICE_IME_SILICONFLOW_MODEL` | 模型名，如 FunAudioLLM/SenseVoiceSmall（免费）/ Qwen/Qwen3-ASR-1.7B |
 | `asr.siliconflow.timeout` | `120` | `VOICE_IME_SILICONFLOW_TIMEOUT` | 硅基流动 SiliconFlow ASR（Beta） |
 | `asr.siliconflow.max_data_mb` | `50` | `VOICE_IME_SILICONFLOW_MAX_DATA_MB` | 硅基流动 SiliconFlow ASR（Beta） |
-| `asr.siliconflow.api_key_secret` | `"SILICONFLOW_API_KEY"` | `VOICE_IME_SILICONFLOW_API_KEY_SECRET` | BWS 密钥名（不是密钥本体）；run-engine.sh 按名注入 |
+| `asr.siliconflow.api_key_secret` | `"SILICONFLOW_API_KEY"` | `VOICE_IME_SILICONFLOW_API_KEY_SECRET` | 已导出的环境别名（不是密钥本体）；不调用秘密管理器 |
 | `asr.whisper.model` | `"large-v3"` | `VOICE_IME_WHISPER_MODEL` | faster-whisper 诊断/兜底后端 |
 | `asr.whisper.device` | `"cuda"` | `VOICE_IME_WHISPER_DEVICE` | faster-whisper 诊断/兜底后端 |
 | `asr.whisper.device_index` | `0` | `VOICE_IME_WHISPER_DEVICE_INDEX` | faster-whisper 诊断/兜底后端 |

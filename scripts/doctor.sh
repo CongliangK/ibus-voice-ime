@@ -1061,7 +1061,7 @@ PYEOF
       fi
       ;;
     mimo-cloud*|volc*|siliconflow*|sf-asr*)
-      ok "云端后端（密钥由 BWS 运行时注入，不做落盘检查）"
+      ok "云端后端（请自行提供环境密钥或受支持的私有凭据；此处不验证 API 密钥/配额）"
       ;;
     *)
       ok "后端 $backend：不做专项检查（自定义命令/vosk/faster-whisper 请自行确认依赖）"

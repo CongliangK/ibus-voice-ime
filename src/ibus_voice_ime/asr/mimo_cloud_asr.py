@@ -53,7 +53,7 @@ def _api_key() -> str:
     )
     key = key.strip()
     if not key:
-        raise RuntimeError("未设置 MiMo API Key：请设置 VOICE_IME_MIMO_API_KEY、MIMO_API_KEY，或通过 bws 注入 XIAOMI_TOKEN_PLAN_CN_API_KEY。")
+        raise RuntimeError("未设置 MiMo API Key：请设置 VOICE_IME_MIMO_API_KEY、MIMO_API_KEY，或显式设置 XIAOMI_TOKEN_PLAN_CN_API_KEY。")
     return key
 
 
