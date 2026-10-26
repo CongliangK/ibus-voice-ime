@@ -131,12 +131,51 @@ def fallback(title, default, checked, multi, options):
         sys.stderr.write("输入不合法，请输入列表中的编号。\n")
 
 
+_WAKEUP_READ_FD = None
+
+
+@contextmanager
+def signal_wakeup():
+    """让信号在进入阻塞系统调用前到达时，也能唤醒 raw 输入等待。"""
+    global _WAKEUP_READ_FD
+    reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    previous_reader, previous_writer = _WAKEUP_READ_FD, None
+    try:
+        previous_writer = signal.set_wakeup_fd(writer)
+        _WAKEUP_READ_FD = reader
+        yield
+    finally:
+        _WAKEUP_READ_FD = previous_reader
+        try:
+            if previous_writer is not None:
+                signal.set_wakeup_fd(previous_writer)
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+
+def read_byte(fd):
+    # 直接阻塞 os.read 有一个 GIL 释放→read 进入的窗口：SIGINT 的 C handler
+    # 已运行，Python handler 却要等 read 返回才执行。联合监听 wakeup pipe，
+    # 不靠超时轮询或额外按键；终端可读后才读一个字节（本进程独占 raw 输入）。
+    if _WAKEUP_READ_FD is not None:
+        while True:
+            ready, _, _ = select.select([fd, _WAKEUP_READ_FD], [], [])
+            if _WAKEUP_READ_FD in ready:
+                pending = os.read(_WAKEUP_READ_FD, 4096)
+                if any(sig in pending for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
+                    raise KeyboardInterrupt
+            if fd in ready:
+                break
+    return os.read(fd, 1)
+
+
 def read_key(fd):
     # 推回缓冲优先：ESC O 消歧推回的字节（如紧跟的回车确认）必须被
     # 后续的确认菜单读到，否则菜单会在空缓冲上死等（红队 P2-2）。
     if _PUSHBACK:
         return bytes([_PUSHBACK.pop(0)])
-    key = os.read(fd, 1)
+    key = read_byte(fd)
     if not key:
         raise EOFError
     if key != b"\x1b":
@@ -194,7 +233,7 @@ def capture_read(fd):
     """
     if _PUSHBACK:
         return bytes([_PUSHBACK.pop(0)]), False
-    key = os.read(fd, 1)
+    key = read_byte(fd)
     if not key:
         raise EOFError
     if key != b"\x1b":
@@ -250,11 +289,12 @@ def terminal_mode():
             pass  # 非主线程等场景无法安装，维持默认行为
 
     try:
-        # 不清空已排队的输入：录入字母与确认可能在同一次读取前到达。
-        tty.setraw(fd, termios.TCSANOW)
-        sys.stderr.write("\x1b[?25l")
-        sys.stderr.flush()
-        yield fd
+        with signal_wakeup():
+            # 不清空已排队的输入：录入字母与确认可能在同一次读取前到达。
+            tty.setraw(fd, termios.TCSANOW)
+            sys.stderr.write("\x1b[?25l")
+            sys.stderr.flush()
+            yield fd
     finally:
         # 输出失败也要恢复调用方信号 disposition。
         try:
