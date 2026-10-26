@@ -7,7 +7,7 @@ config.json > defaults.json > 调用点默认）。若 run-engine.sh 里重新�
 config.json 的渠道选择（asr.backend 轮换失效）——这些字面量必须保持缺席。
 
 同时锁定必须保留的骨架：PYTHONPATH 导出、environment.d 的行级解析
-（env-file-load.sh）、BWS 密钥注入段（渠道判定读 `config get asr.backend`）、
+（env-file-load.sh）、已注入环境别名兼容段（渠道判定读 `config get asr.backend`）、
 陈旧会话环境自愈段（_forget_stale_inherit）。
 """
 from __future__ import annotations
@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # 渠道默认值字面量（代表性样本 ≥5）：任何 `${VOICE_IME_VAR:-默认}` 形式的
 # 渠道/后端**设置类**键都不允许回来——否则 env 层永远压过 config.json 的
-# 渠道选择。例外的 `*_ASR:-0}`（BWS 段的 legacy 渠道 flag 读取比较）与
-# BWS 渠道判定段的内部变量兜底 `${ASR_BACKEND_LC:-qwen3-asr}`（二级回退
+# 渠道选择。例外的 `*_ASR:-0}`（环境别名段的 legacy 渠道 flag 读取比较）与
+# 环境别名渠道判定段的内部变量兜底 `${ASR_BACKEND_LC:-qwen3-asr}`（二级回退
 # 的最后一环，不是 VOICE_IME_ 键导出）是文档化例外，不在此列。
 FORBIDDEN_DEFAULT_LITERALS = (
     "VOICE_IME_ASR_BACKEND:-",
@@ -77,13 +77,15 @@ class RunEngineSlimTest(unittest.TestCase):
         # environment.d 文件路径本身仍要被读取（兼容期：老渠道行作 env 覆盖）。
         self.assertIn("ibus-voice-ime.conf", self.script)
 
-    def test_keeps_bws_section_driven_by_config(self) -> None:
+    def test_aliases_use_config_without_secret_manager(self) -> None:
         # 渠道判定读统一配置（env > config.json > defaults.json）。
         self.assertIn("config get asr.backend", self.script)
         self.assertIn("config get asr.mimo_cloud.api_key_secret", self.script)
         self.assertIn("config get asr.volc.api_key_secret", self.script)
-        self.assertIn("config get asr.siliconflow.api_key_secret", self.script)
-        self.assertIn("bws run --project-id", self.script)
+        self.assertIn("_alias_inherited_key", self.script)
+        self.assertNotIn("bws run", self.script)
+        self.assertNotIn("BWS_ENV_FILE", self.script)
+        self.assertNotIn("cloud_bws_wrapper", self.script)
         # 二级回退：config CLI 失败时读 environment.d 的渠道行，最后才 qwen3-asr。
         self.assertRegex(self.script, r"grep -m1 '\^VOICE_IME_ASR_BACKEND=' \"\$ENV_CONF\"")
         self.assertIn('${ASR_BACKEND_LC:-qwen3-asr}', self.script)

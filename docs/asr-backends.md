@@ -31,7 +31,7 @@
 
 - 保留 `asr.backend=qwen3-asr` 和本地主渠道，**不启用** `asr.siliconflow.enabled`。安装入口不会为兜底调用切换脚本，不因配置兜底重启 IBus。
 - 沿用既有 `asr.siliconflow.{base_url,model,timeout,max_data_mb,api_key_secret}`；向导只增 ASR 模型名输入，默认 `FunAudioLLM/SenseVoiceSmall`，已有值可回车保持。计费以控制台为准。
-- 已有有效环境/BWS 密钥可保留；缺密钥时由独立 `cloud_credentials siliconflow configure` 隐藏录入私有 0600 文件，确认就绪后才应用开启。此检查不联网验证 API 配额。秘密不进向导 JSON、普通配置、argv 或日志。
+- 已有有效显式环境密钥/已注入别名可保留（输入法不执行 BWS/Bitwarden、不读取 token 文件）；缺密钥时由独立 `cloud_credentials siliconflow configure` 隐藏录入私有 0600 文件，确认就绪后才应用开启。此检查不联网验证 API 配额。秘密不进向导 JSON、普通配置、argv 或日志。
 - 只在严格识别的 CUDA OOM / 显存预检失败上云；超时、普通错误、无 GPU 等不作为自动上传授权。保留既有预检选小档行为，**不承诺推理 OOM 后一定先重试小档**。旧 sidecar 的一般 `oom` 错误码不视为授权，需要升级并重启到新错误协议才生效。
 - 兜底只影响当次请求，不修改后续主渠道；watchdog 恢复 UI/丢弃迟到结果，**不保证取消后台线程或撤回已发送的云请求/音频**。
 - `--defaults`、无人值守、prepare-only 与 reconfigure 不新增秘密交互；需要另行配置时在仓库根运行：
@@ -104,7 +104,7 @@ export VOICE_IME_ASR_CMD='my-asr-command {wav}'
 
 ## 密钥与隐私策略
 
-- 云端 Key **不写普通 config.json 或向导结果**；推荐环境变量 / Bitwarden Secrets Manager 运行时注入。SiliconFlow 也支持由安全 helper 保存到用户私有 0600 `asr-secrets.json`（XDG 路径与覆盖项见 [配置文档](<configuration.md>)），LLM 使用独立私有 0600 `llm.json`；二者均 gitignore。
+- 云端 Key **不写普通 config.json 或向导结果**；使用显式环境变量 / 已注入的环境别名，不自动获取外部秘密。SiliconFlow 也支持由安全 helper 保存到用户私有 0600 `asr-secrets.json`（XDG 路径与覆盖项见 [配置文档](<configuration.md>)），LLM 使用独立私有 0600 `llm.json`；二者均 gitignore。
 - 本地 Qwen 默认不上传音频；**显式启用云兜底是例外**。MiMo sidecar / vosk 及本机自定义命令可保持本地，但自定义命令是否联网由其实现决定。
 - 云端后端（MiMo 云 / 火山 / 硅基流动）音频会上传服务商，按需取舍。
 

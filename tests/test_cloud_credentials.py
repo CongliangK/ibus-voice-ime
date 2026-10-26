@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ibus_voice_ime import config
-from ibus_voice_ime.asr import cloud_credentials as creds, cloud_bws_wrapper as bws
+from ibus_voice_ime.asr import cloud_credentials as creds
 
 
 class CredentialsTest(unittest.TestCase):
@@ -264,25 +264,6 @@ class CredentialsTest(unittest.TestCase):
         status = subprocess.run([*command, "status"], text=True, capture_output=True, env=env, timeout=5)
         self.assertEqual(status.returncode, 0)
         self.assertEqual(json.loads(status.stdout), {"status": "ready", "source": "file"})
-
-
-class OptionalBwsTest(unittest.TestCase):
-    def test_bws_failure_starts_local_engine_once(self):
-        for failure in (subprocess.CompletedProcess([], 1), OSError("missing")):
-            with self.subTest(failure=failure), mock.patch.object(bws.subprocess, "run", side_effect=failure if isinstance(failure, OSError) else None, return_value=failure), mock.patch.object(bws.os, "execv", side_effect=SystemExit(0)) as execute:
-                with self.assertRaises(SystemExit):
-                    bws.main(["project", "/fake/python", "/fake/engine", "arg"])
-                execute.assert_called_once_with("/fake/python", ["/fake/python", "/fake/engine", "arg"])
-
-    def test_started_engine_failure_never_restarts_engine(self):
-        def run(command, **kwargs):
-            import shlex
-            script = shlex.split(command[-1])
-            Path(script[2].rstrip(";")).touch()
-            return subprocess.CompletedProcess(command, 7)
-        with mock.patch.object(bws.subprocess, "run", side_effect=run), mock.patch.object(bws.os, "execv") as execute:
-            self.assertEqual(bws.main(["project", "/fake/python", "/fake/engine"]), 7)
-            execute.assert_not_called()
 
 
 class CredentialsPtyTest(unittest.TestCase):

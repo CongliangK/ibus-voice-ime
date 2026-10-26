@@ -48,7 +48,7 @@ pip 包源属向导题目而非 CLI 选项，当前值为三态：清华镜像�
 
 helper 只在实际确认且 dry-run 已退出后、apply/init 之前执行；LLM helper exit0 成功或安全跳过，非零（含130取消）立即停止。ASR `PYTHONPATH=src python3 -m ibus_voice_ime.asr.cloud_credentials siliconflow status` 只输出 status/source JSON，exit0 ready、1 missing、2 invalid；已有有效凭据不重复索要，否则 configure，随后再次 status 检查，无 ready 不启用。两个私有文件为用户 0600；shell 不接触具体参数或 key，不把秘密放 argv/日志。`--defaults` / `--yes` / `--non-interactive`、无TTY自动默认、prepare-only 与 reconfigure 不提供新详配/启用入口，不读写新秘密；独立 helper 指引保留。`--dry-run` 不调用 helper、不索要或使用 key、不写秘密文件或联网；保留旧向导读取已有 llm.json 的 JSON 合法性与 enabled 开关的只读预览。显式资产/方案 flags 跳整个向导语义不变。
 
-离线端到端回归位于 `tests/test_setup_cloud_ui.py`：控制 PTY 运行真实 remote/setup/wizard/applier，使用临时 file:// Git 远端及 A/B 协议 mock，校验调用顺序/密钥边界；不等于真实 helper/GPU/API 验收。
+离线端到端回归包括 `tests/test_setup_cloud_ui.py`（PTY 运行真实 remote/setup/wizard/applier，临时 file:// Git 远端及 helper 协议 mock，校验编排与密钥边界）和 `tests/test_setup_real_cloud_helpers.py`（真实隐藏录入 helper 与私有文件持久化）。两者都不等于真实 GPU/云 API 验收。
 
 本地 Qwen 方案还会询问「pip 包源（Python 依赖下载）」：清华镜像（默认，国内直连、无需代理，与既有行为一致）或官方 PyPI（绕开镜像直用 pypi.org，适配代理内容级劫持镜像的场景；通常需自配代理，选中时向导当场提示可配合 `--proxy http://127.0.0.1:7890` 或先 export 代理变量）。当前值取自进程环境的 `VOICE_IME_PIP_INDEX_URL`，未设置时回落 environment.d 持久行——同一旧登录会话内重跑向导不会丢官方源选择；取到自定义 URL 时它作为可见的第三种「当前值」呈现（如「当前：自定义 URL（回车保持）」，菜单追加「保持当前自定义 URL」为回车默认项），回车/`--defaults` 保持该 URL 原样用于本次安装，两项菜单（清华镜像/官方 PyPI）编号不变，显式改选才会覆盖它。
 
@@ -159,8 +159,8 @@ VOICE_IME_QWEN_ASR_VERIFY_TIMEOUT=300 ./scripts/setup-qwen-asr.sh --verify-only
 
 - 识别/预热超时只回收本输入法拥有的 sidecar，外部服务交给其管理者处理；下一次听写可重新启动。总处理 watchdog 恢复 UI 空闲并丢弃迟到结果，可按次设置 `VOICE_IME_PROCESSING_TIMEOUT`（秒，最大 1800）。它不是任意 Python 工作线程的强制取消器。录音停止采用有界读、TERM→KILL→wait 和非管道 stderr 诊断；成功返回前必须封口 WAV。
 - `/health` 的 `idle/ready/error` 区分懒加载/空闲卸载、模型就绪、加载失败；HTTP 200 只代表服务存活。`/warm` 只有模型真正加载成功才返回成功。稳定加载故障会冷却重试；显存不足不缓存，释放显存后可立即再试。
-- Qwen 当次云兜底授权使用独立 fail-closed 读取：`asr.qwen3.cloud_fallback` 只接受 JSON 字面量 `true`；最高优先级 `VOICE_IME_QWEN_ASR_CLOUD_FALLBACK` 只接受 `1/true/yes/on`（忽略大小写、首尾空白）。空串、未知值及非 bool JSON 一律拒绝，不回落较低层的许可；历史 `env_bool` 语义不变。启动 shell 与识别运行期共用此判据。
-- 本地 Qwen 的可选 BWS 凭据获取默认墙钟预算 2 秒；仅环境变量 `VOICE_IME_OPTIONAL_BWS_TIMEOUT` 可设为 0.1–10 秒有限数值，非法值回到 2 秒。BWS 只运行短命凭据导出器，stdout 私有管道、stderr 丢弃，不写密钥临时文件/argv/日志；失败或超时回收独立进程组并 wait，随后只 exec 一次本地 engine。取钥期间正常 TERM/INT 取消同样回收并 wait，但不启动 engine；专属信号处理在取钥结束后恢复，不污染后续 exec。长驻 engine 从不位于该超时进程组中，不受取钥预算限制；超时不读取后续迟到凭据。此预算不改变主云后端原有启动路径，也不是整个启动脚本所有本地准备步骤的总超时。
+- Qwen 当次云兜底授权使用独立 fail-closed 读取：`asr.qwen3.cloud_fallback` 只接受 JSON 字面量 `true`；最高优先级 `VOICE_IME_QWEN_ASR_CLOUD_FALLBACK` 只接受 `1/true/yes/on`（忽略大小写、首尾空白）。空串、未知值及非 bool JSON 一律拒绝，不回落较低层的许可；历史 `env_bool` 语义不变。识别运行期使用此判据；启动 shell 不再为兜底自动获取凭据。
+- 引擎启动不调用 BWS/Bitwarden 或读取其 token 文件；旧 `VOICE_IME_OPTIONAL_BWS_TIMEOUT` 已无作用。云端凭据仅使用显式环境变量（兼容已注入的自定义 secret-name 别名）或受支持的私有 0600 文件。缺 SiliconFlow 凭据时不影响本地 Qwen 启动；严格授权的显存不足兜底也不会另行取钥。
 
 ## 键盘输入链路（Rime）
 
@@ -283,7 +283,7 @@ export VOICE_IME_CLIPBOARD_MAX_CHARS=20000            # 最大提交字符数
    # Token Plan 中国集群；也可用 sgp / ams / payg / 完整 Base URL
    VOICE_IME_MIMO_API_KEY='tp-xxxxx' ./scripts/switch-mimo-cloud-asr.sh cn
    ```
-   API Key 推荐通过 BWS 运行时注入 `XIAOMI_TOKEN_PLAN_CN_API_KEY`，不要写入文档或提交到仓库。
+   API Key 使用显式环境变量 `VOICE_IME_MIMO_API_KEY`（兼容已注入的 `XIAOMI_TOKEN_PLAN_CN_API_KEY`），不要写入文档或提交到仓库。
 5. `faster-whisper`（稳定兜底/诊断后端；显式切换时默认使用 NVIDIA GPU/CUDA STT）：
    ```bash
    ./setup-asr.sh
@@ -334,7 +334,7 @@ PYTHONPATH=src python3 -m ibus_voice_ime.config set llm.prompts.system '你是�
 PYTHONPATH=src python3 -m ibus_voice_ime.config set recording.max_seconds 120     # toggle 模式最长录音 2 分钟
 ```
 
-API Key 等密钥优先环境变量 / BWS 运行时注入，不写入普通 config.json；SiliconFlow 安全 helper 另支持用户私有 0600 asr-secrets.json（VOICE_IME_ASR_SECRETS_CONFIG 覆盖），不属于普通配置。老用户迁移：environment.d 里的渠道行仍生效但会压过 config.json——重跑 `./install.sh` 自动迁移；switch 脚本每次运行也会自动清理这些旧渠道行。**路径型渠道行（`VOICE_IME_QWEN_ASR_PYTHON`、`VOICE_IME_MIMO_ASR_*_PATH` 等）只在目标路径真实存在时保留**：指向已消失路径（旧克隆、删掉的 venv）的行是「重装也修不好」的根源——它随登录进入会话环境，优先级高于 config.json 与仓库默认，删目录、重装、在单个终端 `unset` 都清不掉。install.sh 现在写回前用 [env-sanitize.sh](scripts/env-sanitize.sh)（`--from-file` 模式，与运行期自愈同一套存在性语义）剔除这类行，并 `systemctl --user unset-environment` 同步清 systemd 用户环境；[doctor](scripts/doctor.sh) 的 environment.d 检查会列出具体行、判定哪些是陈旧路径型行，并在 Qwen 解释器/模型 FAIL 下点名生效值来自哪一层（环境变量 vs config.json）及对应修复命令，不再只给一句「运行 ./install.sh」。
+API Key 等密钥优先显式环境变量 / 已注入环境别名，不写入普通 config.json；SiliconFlow 安全 helper 另支持用户私有 0600 asr-secrets.json（VOICE_IME_ASR_SECRETS_CONFIG 覆盖），不属于普通配置。老用户迁移：environment.d 里的渠道行仍生效但会压过 config.json——重跑 `./install.sh` 自动迁移；switch 脚本每次运行也会自动清理这些旧渠道行。**路径型渠道行（`VOICE_IME_QWEN_ASR_PYTHON`、`VOICE_IME_MIMO_ASR_*_PATH` 等）只在目标路径真实存在时保留**：指向已消失路径（旧克隆、删掉的 venv）的行是「重装也修不好」的根源——它随登录进入会话环境，优先级高于 config.json 与仓库默认，删目录、重装、在单个终端 `unset` 都清不掉。install.sh 现在写回前用 [env-sanitize.sh](scripts/env-sanitize.sh)（`--from-file` 模式，与运行期自愈同一套存在性语义）剔除这类行，并 `systemctl --user unset-environment` 同步清 systemd 用户环境；[doctor](scripts/doctor.sh) 的 environment.d 检查会列出具体行、判定哪些是陈旧路径型行，并在 Qwen 解释器/模型 FAIL 下点名生效值来自哪一层（环境变量 vs config.json）及对应修复命令，不再只给一句「运行 ./install.sh」。
 
 ### VAD / 静音自动停止（fixed 模式可选）
 

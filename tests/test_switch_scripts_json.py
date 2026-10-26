@@ -56,7 +56,7 @@ class _SwitchSandbox(unittest.TestCase):
         cls.sb = Path(tempfile.mkdtemp(prefix="cfg-sandbox-"))
         # 脚本副本（ROOT_DIR 将指向沙箱）
         (cls.sb / "scripts").mkdir()
-        for name in ("switch-siliconflow-asr.sh", "switch-qwen-asr.sh", "ibus-restart.sh", "activate-voice-engine.sh", "env-sanitize.sh"):
+        for name in (*SWITCH_SCRIPTS, "ibus-restart.sh", "activate-voice-engine.sh", "env-sanitize.sh"):
             target = cls.sb / "scripts" / name
             shutil.copy2(ROOT / "scripts" / name, target)
             target.chmod(0o755)
@@ -154,6 +154,39 @@ class _SwitchSandbox(unittest.TestCase):
 
 
 class SiliconflowSwitchJsonTest(_SwitchSandbox):
+    def test_private_key_switch_uses_runtime_resolver_without_plaintext_export(self) -> None:
+        with tempfile.TemporaryDirectory(dir=self.home) as directory:
+            private = Path(directory) / "asr-secrets.json"
+            private.write_text('{"version":1,"siliconflow":{"api_key":"fake-private-key"}}')
+            private.chmod(0o600)
+            result = self._run_script("switch-siliconflow-asr.sh", extra_env={
+                "VOICE_IME_ASR_SECRETS_CONFIG": str(private),
+            })
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(self.config_json.read_text())["asr"]["backend"], "siliconflow-asr")
+            for text in (result.stdout, result.stderr, self.config_json.read_text(), self.env_file.read_text()):
+                self.assertNotIn("fake-private-key", text)
+
+    def test_missing_keys_do_not_accept_secret_manager_token_file(self) -> None:
+        marker = self.home / "secret-manager-called"
+        token = self.home / "legacy-token.env"
+        token.write_text("BWS_ACCESS_TOKEN=fake-token\nVOICE_IME_BWS_PROJECT_ID=fake-project\n")
+        canary = self.sb / "bin/bws"
+        canary.write_text('#!/bin/sh\ntouch "$BWS_TEST_MARKER"\nexit 99\n')
+        canary.chmod(0o755)
+        before = self.config_json.read_bytes() if self.config_json.exists() else None
+        for script in ("switch-mimo-cloud-asr.sh", "switch-volc-bigmodel-asr.sh", "switch-siliconflow-asr.sh"):
+            with self.subTest(script=script):
+                result = self._run_script(script, extra_env={
+                    "VOICE_IME_BWS_ENV_FILE": str(token), "BWS_TEST_MARKER": str(marker),
+                    "VOICE_IME_ASR_SECRETS_CONFIG": str(self.home / "no-asr-secrets.json"),
+                })
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("未提供可用 API Key", result.stderr)
+                self.assertNotIn("fake-token", result.stdout + result.stderr)
+                self.assertEqual(self.config_json.read_bytes() if self.config_json.exists() else None, before)
+                self.assertFalse(marker.exists())
+
     def test_10_switch_writes_json_and_cleans_env_file(self) -> None:
         self._seed_env_file()
         result = self._run_script(
@@ -168,7 +201,7 @@ class SiliconflowSwitchJsonTest(_SwitchSandbox):
         # 密钥本体绝不落盘（config.json 全文、environment.d 全文）。
         self.assertNotIn("sk-dummy", self.config_json.read_text(encoding="utf-8"))
         self.assertNotIn("sk-dummy", self.env_file.read_text(encoding="utf-8"))
-        # 密钥名进 config（BWS 运行时按名注入）。
+        # 已注入环境的别名进入 config（不获取外部秘密）。
         self.assertEqual(
             data["asr"]["siliconflow"].get("api_key_secret"),
             "SILICONFLOW_API_KEY",

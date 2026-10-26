@@ -172,94 +172,36 @@ if [[ -n "$CUDA_PIP_LIB_PATH" ]]; then
   export LD_LIBRARY_PATH="$CUDA_PIP_LIB_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-# If a cloud ASR backend is selected but its API key is not present in the
-# environment, load it just-in-time from Bitwarden Secrets Manager.  This keeps
-# keys out of persistent environment.d files; only this engine process
-# receives the injected secret(s).  MiMo cloud, Volcano bigmodel and
-# SiliconFlow ASR are all supported, and a single bws run wrapper can inject
-# several if several are somehow configured.
-#
-# 渠道判定与密钥名改为从统一配置读（env > config.json > defaults.json，
-# `config get` CLI 已实现该优先级）：本脚本不再导出渠道默认值，否则 env 层
-# 永远压过 config.json 的渠道选择。遗留 VOICE_IME_*_ASR 渠道 flag 仍作为 env
-# 覆盖开关参与判定。python 早晚要起，这点开销可接受。
-ASR_BACKEND_LC="$("$PYTHON" -m ibus_voice_ime.config get asr.backend 2>/dev/null || true)"
+# Cloud keys come only from the inherited environment or private credentials.
+# Never execute a secret manager or load its token file during engine startup.
+# MiMo/Volcano retain configured secret-name aliases for already-exported keys;
+# SiliconFlow resolves aliases/private 0600 files inside cloud_credentials.
+ASR_BACKEND_LC="${VOICE_IME_ASR_BACKEND-}"
 if [[ -z "$ASR_BACKEND_LC" ]]; then
-  # 二级回退：config CLI 失败（如 defaults.json 损坏/包缺失）时，读
-  # environment.d 里残留的渠道行；都没有才落 qwen3-asr。
+  ASR_BACKEND_LC="$("$PYTHON" -m ibus_voice_ime.config get asr.backend 2>/dev/null || true)"
+fi
+if [[ -z "$ASR_BACKEND_LC" ]]; then
   ASR_BACKEND_LC="$(grep -m1 '^VOICE_IME_ASR_BACKEND=' "$ENV_CONF" 2>/dev/null | cut -d= -f2- || true)"
 fi
 ASR_BACKEND_LC="${ASR_BACKEND_LC:-qwen3-asr}"
 ASR_BACKEND_LC="${ASR_BACKEND_LC,,}"
-MIMO_ACTIVE=0
-VOLC_ACTIVE=0
-SILICONFLOW_ACTIVE=0
-SILICONFLOW_OPTIONAL=0
-QWEN_FALLBACK="$("$PYTHON" -c 'from ibus_voice_ime import config; print(int(config.env_consent("VOICE_IME_QWEN_ASR_CLOUD_FALLBACK")))' 2>/dev/null || echo 0)"
-QWEN_SELECTED="$("$PYTHON" -c 'from ibus_voice_ime.asr import qwen_asr_runtime; print(int(qwen_asr_runtime.selected()))' 2>/dev/null || echo 0)"
-if [[ "$QWEN_SELECTED" == "1" && "$QWEN_FALLBACK" == "1" ]]; then
-  SILICONFLOW_OPTIONAL=1
-fi
+
+# Indirect expansion is data-only: reject untrusted names instead of eval/code.
+_alias_inherited_key() {
+  local target="$1" name="$2"
+  if [[ "$name" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ && -n "${!name:-}" ]]; then
+    export "$target=${!name}"
+  fi
+}
 if [[ -z "${VOICE_IME_MIMO_API_KEY:-${MIMO_API_KEY:-}}" ]] && \
    [[ "$ASR_BACKEND_LC" == "mimo-cloud" || "$ASR_BACKEND_LC" == "mimo-cloud-asr" || "$ASR_BACKEND_LC" == "mimo-api" || "$ASR_BACKEND_LC" == "mimo-api-asr" || "$ASR_BACKEND_LC" == "mimo-tokenplan-asr" || "${VOICE_IME_MIMO_CLOUD_ASR:-0}" == "1" ]]; then
-  MIMO_ACTIVE=1
+  MIMO_SECRET="${VOICE_IME_MIMO_API_KEY_SECRET:-$("$PYTHON" -m ibus_voice_ime.config get asr.mimo_cloud.api_key_secret 2>/dev/null || echo XIAOMI_TOKEN_PLAN_CN_API_KEY)}"
+  _alias_inherited_key VOICE_IME_MIMO_API_KEY "$MIMO_SECRET"
 fi
 if [[ -z "${VOICE_IME_VOLC_API_KEY:-${VOLC_BIGMODEL_API_KEY:-${VOLC_ASR_API_KEY:-}}}" ]] && \
    [[ "$ASR_BACKEND_LC" == "volc" || "$ASR_BACKEND_LC" == "volc-asr" || "$ASR_BACKEND_LC" == "volc-engine-asr" || "$ASR_BACKEND_LC" == "volc-bigmodel" || "$ASR_BACKEND_LC" == "volc-bigmodel-asr" || "$ASR_BACKEND_LC" == "doubao-asr" || "$ASR_BACKEND_LC" == "doubao-bigmodel-asr" || "${VOICE_IME_VOLC_BIGMODEL_ASR:-0}" == "1" ]]; then
-  VOLC_ACTIVE=1
-fi
-if [[ -z "${VOICE_IME_SILICONFLOW_API_KEY:-${SILICONFLOW_API_KEY:-}}" ]] && \
-   [[ "$ASR_BACKEND_LC" == "siliconflow" || "$ASR_BACKEND_LC" == "siliconflow-asr" || "$ASR_BACKEND_LC" == "sf-asr" || "${VOICE_IME_SILICONFLOW_ASR:-0}" == "1" || "$SILICONFLOW_OPTIONAL" == "1" ]]; then
-  SILICONFLOW_ACTIVE=1
-fi
-if [[ "$MIMO_ACTIVE" == "1" || "$VOLC_ACTIVE" == "1" || "$SILICONFLOW_ACTIVE" == "1" ]]; then
-  BWS_ENV_FILE="${VOICE_IME_BWS_ENV_FILE:-${PI_BWS_ENV_FILE:-$HOME/.config/pi-secrets/bws.env}}"
-  if [[ -r "$BWS_ENV_FILE" ]] && command -v bws >/dev/null 2>&1; then
-    if [[ -x "$ROOT_DIR/scripts/env-file-load.sh" ]]; then
-      eval "$("$ROOT_DIR/scripts/env-file-load.sh" "$BWS_ENV_FILE")"
-    else
-      set -a
-      # shellcheck disable=SC1090
-      source "$BWS_ENV_FILE"
-      set +a
-    fi
-    BWS_PROJECT_ID="${VOICE_IME_BWS_PROJECT_ID:-${BWS_PI_PROJECT_ID:-}}"
-    if [[ -n "${BWS_ACCESS_TOKEN:-}" && -n "$BWS_PROJECT_ID" ]]; then
-      if [[ "$SILICONFLOW_OPTIONAL" == "1" ]]; then
-        # Optional credentials must not make local Qwen depend on BWS uptime.
-        # The resolver reads the configured injected env name directly; no key
-        # values or untrusted secret names are interpolated into shell code.
-        exec "$PYTHON" -m ibus_voice_ime.asr.cloud_bws_wrapper "$BWS_PROJECT_ID" "$PYTHON" "$ENGINE" "$@"
-      fi
-      PY_CMD=("$PYTHON" "$ENGINE" "$@")
-      printf -v PY_CMD_Q '%q ' "${PY_CMD[@]}"
-      # Build the in-wrapper env injection lines for each active backend.
-      # Secret NAMES come from the unified config (asr.*.api_key_secret，
-      # env VOICE_IME_*_API_KEY_SECRET 仍可覆盖——`config get` 已实现该优先级)；
-      # the raw key itself never appears in any persisted file.
-      BWS_INJECT=""
-      if [[ "$MIMO_ACTIVE" == "1" ]]; then
-        MIMO_SECRET="$("$PYTHON" -m ibus_voice_ime.config get asr.mimo_cloud.api_key_secret 2>/dev/null || echo XIAOMI_TOKEN_PLAN_CN_API_KEY)"
-        BWS_INJECT+="if [[ -z \"\${VOICE_IME_MIMO_API_KEY:-}\" && -n \"\${${MIMO_SECRET}:-}\" ]]; then export VOICE_IME_MIMO_API_KEY=\"\${${MIMO_SECRET}}\"; fi; "
-      fi
-      if [[ "$VOLC_ACTIVE" == "1" ]]; then
-        VOLC_SECRET="$("$PYTHON" -m ibus_voice_ime.config get asr.volc.api_key_secret 2>/dev/null || echo VOLC_BIGMODEL_ASR_API_KEY)"
-        BWS_INJECT+="if [[ -z \"\${VOICE_IME_VOLC_API_KEY:-}\" && -n \"\${${VOLC_SECRET}:-}\" ]]; then export VOICE_IME_VOLC_API_KEY=\"\${${VOLC_SECRET}}\"; fi; "
-      fi
-      if [[ "$SILICONFLOW_ACTIVE" == "1" ]]; then
-        SILICONFLOW_SECRET="$("$PYTHON" -m ibus_voice_ime.config get asr.siliconflow.api_key_secret 2>/dev/null || echo SILICONFLOW_API_KEY)"
-        if [[ "$SILICONFLOW_SECRET" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
-          BWS_INJECT+="if [[ -z \"\${VOICE_IME_SILICONFLOW_API_KEY:-}\" && -n \"\${${SILICONFLOW_SECRET}:-}\" ]]; then export VOICE_IME_SILICONFLOW_API_KEY=\"\${${SILICONFLOW_SECRET}}\"; fi; "
-        else
-          echo "SiliconFlow api_key_secret 不是合法环境变量名；忽略注入。" >&2
-        fi
-      fi
-      exec bws run --project-id "$BWS_PROJECT_ID" --shell bash -- "
-${BWS_INJECT}
-exec $PY_CMD_Q
-"
-    fi
-  fi
+  VOLC_SECRET="${VOICE_IME_VOLC_API_KEY_SECRET:-$("$PYTHON" -m ibus_voice_ime.config get asr.volc.api_key_secret 2>/dev/null || echo VOLC_BIGMODEL_ASR_API_KEY)}"
+  _alias_inherited_key VOICE_IME_VOLC_API_KEY "$VOLC_SECRET"
 fi
 
 exec "$PYTHON" "$ENGINE" "$@"

@@ -53,7 +53,7 @@ MiMo Token Plan（OpenAI-compatible）与火山豆包 bigmodel（异步提交 + 
 
 ### 11. 工程化设施
 
-- `run-engine.sh`：环境装配层（environment.d 加载、全量 `VOICE_IME_*` 默认值、CUDA pip 库路径、BWS 密钥运行时注入）
+- `run-engine.sh`：环境装配层（environment.d 加载、显式覆盖与环境别名兼容、CUDA pip 库路径；不获取外部秘密）
 - `install.sh` / `uninstall.sh` / `scripts/check-environment.sh`：安装注册、卸载、新机器环境预检（OK/WARN/FAIL 分级）
 - `log_trim.py`：日志保留策略（默认最近 1000 行，启动与写入双端裁剪）
 - `tools/validate.py` + CI 工作流：三级验证门禁（见 [validation.md](validation.md)）

@@ -12,7 +12,7 @@ multipart/form-data request with exactly two fields — ``file`` (binary audio,
 免费档有 RPM/TPM 限流。``api.siliconflow.cn`` 大陆可直连，无需代理。
 
 Authentication uses a single ``Authorization: Bearer {API_KEY}`` header.
-Keys resolve from explicit environment variables, injected BWS secrets or a
+Keys resolve from explicit environment variables, already-exported environment aliases or a
 0600 private ASR credentials file; never from ordinary config.json.
 """
 from __future__ import annotations

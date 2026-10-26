@@ -8,10 +8,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # 统一 JSON 配置时代：渠道与后端设置写入 ~/.config/ibus-voice-ime/config.json
 # （asr.backend 是渠道唯一事实源）；environment.d 的渠道行只删不写回，
 # systemd 用户管理器里的渠道键一律 unset，防止残留 env 压过 config.json。
-# The API key (Authorization: Bearer) is injected at runtime from Bitwarden
-# Secrets Manager (bws); only the secret NAME is persisted (config 的
-# asr.siliconflow.api_key_secret)，never the raw key.
-
+# Keys come from explicit environment variables (SiliconFlow also supports its
+# private 0600 credential file). Persist only the environment alias name.
 PYTHON="$ROOT_DIR/.venv/bin/python"
 if [[ ! -x "$PYTHON" ]]; then
   PYTHON="$(command -v python3)"
@@ -20,22 +18,23 @@ export PYTHONPATH="$ROOT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 cfg() { "$PYTHON" -m ibus_voice_ime.config "$@"; }
 
 API_KEY="${VOICE_IME_SILICONFLOW_API_KEY:-${SILICONFLOW_API_KEY:-}}"
-USE_BWS_KEY=0
-BWS_ENV_FILE="${VOICE_IME_BWS_ENV_FILE:-${PI_BWS_ENV_FILE:-$HOME/.config/pi-secrets/bws.env}}"
-BWS_SECRET_NAME="${VOICE_IME_SILICONFLOW_API_KEY_SECRET:-SILICONFLOW_API_KEY}"
-if [[ -z "$API_KEY" && -r "$BWS_ENV_FILE" && -x "$ROOT_DIR/run-engine.sh" && $(command -v bws 2>/dev/null || true) ]]; then
-  USE_BWS_KEY=1
-elif [[ -z "$API_KEY" && -t 0 ]]; then
+SECRET_NAME="${VOICE_IME_SILICONFLOW_API_KEY_SECRET:-$(cfg get asr.siliconflow.api_key_secret 2>/dev/null || echo SILICONFLOW_API_KEY)}"
+if [[ -z "$API_KEY" && "$SECRET_NAME" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+  API_KEY="${!SECRET_NAME:-}"
+fi
+USE_PRIVATE_KEY=0
+if [[ -z "$API_KEY" ]] && "$PYTHON" -m ibus_voice_ime.asr.cloud_credentials siliconflow status >/dev/null 2>&1; then
+  USE_PRIVATE_KEY=1
+fi
+if [[ -z "$API_KEY" && "$USE_PRIVATE_KEY" != "1" && -t 0 ]]; then
   read -rsp "请输入硅基流动 API Key（sk-...）：" API_KEY
   echo
 fi
-if [[ -z "$API_KEY" && "$USE_BWS_KEY" != "1" ]]; then
+if [[ -z "$API_KEY" && "$USE_PRIVATE_KEY" != "1" ]]; then
   cat >&2 <<'EOF_ERR'
-未提供硅基流动 API Key，也没有找到可用的 Bitwarden Secrets Manager 配置。
-请用以下任一方式运行：
+未提供可用 API Key。请显式设置环境变量后运行：
   VOICE_IME_SILICONFLOW_API_KEY='sk-xxx' ./scripts/switch-siliconflow-asr.sh
-或到 https://cloud.siliconflow.cn 创建 API Key，并配置 ~/.config/pi-secrets/bws.env，
-在项目中保存 SILICONFLOW_API_KEY。
+或先运行 PYTHONPATH=src python3 -m ibus_voice_ime.asr.cloud_credentials siliconflow configure 保存私有凭据。
 EOF_ERR
   exit 1
 fi
@@ -96,8 +95,8 @@ cfg set asr.volc.enabled 0
 cfg set asr.siliconflow.enabled 1
 cfg set asr.siliconflow.base_url "$BASE_URL"
 cfg set asr.siliconflow.model "$MODEL"
-# 密钥名（不是密钥本身）迁入 config；BWS 运行时按该名字注入原始 Key。
-cfg set asr.siliconflow.api_key_secret "$BWS_SECRET_NAME"
+# 只保存已注入环境的别名，不执行秘密管理器、不持久化密钥。
+cfg set asr.siliconflow.api_key_secret "$SECRET_NAME"
 
 # environment.d 渠道行只删不写回；systemctl 用户环境同步 unset。
 mkdir -p "$(dirname "$ENV_FILE")"
@@ -108,17 +107,12 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 chmod 600 "$ENV_FILE" 2>/dev/null || true
 systemctl --user unset-environment "${CHANNEL_ENV_KEYS[@]}" 2>/dev/null || true
-if [[ "$USE_BWS_KEY" != "1" ]]; then
-  echo "提示：手动提供的 API Key 只注入当前运行环境，不写入任何文件；建议配置 bws/$BWS_SECRET_NAME。"
-fi
+echo "提示：环境 API Key 仅透传本次运行，不写入普通配置；后续会话需自行提供。"
 
 pkill -f 'python.*[m]imo_asr_server\.py' 2>/dev/null || true
 pkill -f 'python.*[q]wen_asr_server\.py' 2>/dev/null || true
-if [[ "$USE_BWS_KEY" == "1" ]]; then
-  unset VOICE_IME_SILICONFLOW_API_KEY SILICONFLOW_API_KEY
-else
-  # 手动提供的 Key 只注入本次 spawn 的 ibus-daemon（下方前缀）；
-  # 不写入 systemd 用户管理器，避免明文 Key 对整个用户会话可见。
+# 不把明文 Key 写入 systemd 用户管理器。
+if [[ "$USE_PRIVATE_KEY" != "1" ]]; then
   export VOICE_IME_SILICONFLOW_API_KEY="$API_KEY"
 fi
 COMPONENT_DIR="$HOME/.local/share/ibus/component"
@@ -144,11 +138,7 @@ VOICE_IME_LLM_MODEL="${VOICE_IME_SWITCH_LLM_MODEL:-qwen3.5-0.8b}" \
 # 激活语义见 scripts/activate-voice-engine.sh（GNOME 输入源注册即可用，重试后降级判定）
 "$(dirname "$0")/activate-voice-engine.sh" || true
 
-if [[ "$USE_BWS_KEY" == "1" ]]; then
-  echo "已切换到硅基流动 ASR：$MODEL @ $BASE_URL（API Key 由 bws/$BWS_SECRET_NAME 运行时注入，不写入任何文件）"
-else
-  echo "已切换到硅基流动 ASR：$MODEL @ $BASE_URL"
-fi
+echo "已切换到硅基流动 ASR：$MODEL @ $BASE_URL"
 echo "配置已写入 config.json：$CONFIG_JSON"
 echo "计费：SenseVoiceSmall 官方定价页标注免费；Qwen3-ASR 系按音频时长计费"
 echo "      （如 Qwen/Qwen3-ASR-1.7B 约 ¥0.00022/秒 ≈ 0.0132 元/分钟）——一律以控制台账单为准（注册 https://cloud.siliconflow.cn）。"

@@ -44,9 +44,9 @@ class SecretPersistencePolicyTest(unittest.TestCase):
 
     def test_mimo_cloud_switch_persists_secret_name(self) -> None:
         script = Path("scripts/switch-mimo-cloud-asr.sh").read_text(encoding="utf-8")
-        self.assertIn('cfg set asr.mimo_cloud.api_key_secret "$BWS_SECRET_NAME"', script)
+        self.assertIn('cfg set asr.mimo_cloud.api_key_secret "$SECRET_NAME"', script)
         # 旧渠道（environment.d 行）不得残留。
-        self.assertNotIn("VOICE_IME_MIMO_API_KEY_SECRET=$BWS_SECRET_NAME", script)
+        self.assertNotIn("VOICE_IME_MIMO_API_KEY_SECRET=$SECRET_NAME", script)
 
     def test_volc_switch_does_not_persist_raw_api_key(self) -> None:
         script = Path("scripts/switch-volc-bigmodel-asr.sh").read_text(encoding="utf-8")
@@ -55,8 +55,8 @@ class SecretPersistencePolicyTest(unittest.TestCase):
 
     def test_volc_switch_persists_secret_name(self) -> None:
         script = Path("scripts/switch-volc-bigmodel-asr.sh").read_text(encoding="utf-8")
-        self.assertIn('cfg set asr.volc.api_key_secret "$BWS_SECRET_NAME"', script)
-        self.assertNotIn("VOICE_IME_VOLC_API_KEY_SECRET=$BWS_SECRET_NAME", script)
+        self.assertIn('cfg set asr.volc.api_key_secret "$SECRET_NAME"', script)
+        self.assertNotIn("VOICE_IME_VOLC_API_KEY_SECRET=$SECRET_NAME", script)
 
     def test_siliconflow_switch_does_not_persist_raw_api_key(self) -> None:
         script = Path("scripts/switch-siliconflow-asr.sh").read_text(encoding="utf-8")
@@ -65,8 +65,8 @@ class SecretPersistencePolicyTest(unittest.TestCase):
 
     def test_siliconflow_switch_persists_secret_name(self) -> None:
         script = Path("scripts/switch-siliconflow-asr.sh").read_text(encoding="utf-8")
-        self.assertIn('cfg set asr.siliconflow.api_key_secret "$BWS_SECRET_NAME"', script)
-        self.assertNotIn("VOICE_IME_SILICONFLOW_API_KEY_SECRET=$BWS_SECRET_NAME", script)
+        self.assertIn('cfg set asr.siliconflow.api_key_secret "$SECRET_NAME"', script)
+        self.assertNotIn("VOICE_IME_SILICONFLOW_API_KEY_SECRET=$SECRET_NAME", script)
 
     def test_local_switch_scripts_have_no_secret_persistence(self) -> None:
         # 本地后端（qwen / mimo）没有 API Key：switch 脚本不持久化任何密钥，

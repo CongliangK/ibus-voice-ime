@@ -10,9 +10,9 @@ recording from this input method can be transcribed without a public audio URL.
 Flow: submit task (returns X-Api-Request-Id) -> poll query until the response
 header ``X-Api-Status-Code`` is ``20000000`` -> return ``result.text``.
 
-Authentication uses a single ``X-Api-Key``.  The key must not be persisted in
-config files; it is injected at runtime from Bitwarden Secrets Manager by
-``run-engine.sh`` (see ``VOICE_IME_VOLC_API_KEY_SECRET``).
+Authentication uses a single ``X-Api-Key``. The key must not be persisted in
+ordinary config files; supply an explicit environment key or an already-exported
+alias (see ``VOICE_IME_VOLC_API_KEY_SECRET``). No secret manager is executed.
 """
 from __future__ import annotations
 
@@ -94,8 +94,8 @@ def _api_key() -> str:
     key = key.strip()
     if not key:
         raise RuntimeError(
-            "未设置火山引擎 ASR API Key：请设置 VOICE_IME_VOLC_API_KEY，或通过 bws 注入"
-            " VOLC_BIGMODEL_ASR_API_KEY（运行时由 run-engine.sh 的 BWS 包装注入）。"
+            "未设置火山引擎 ASR API Key：请设置 VOICE_IME_VOLC_API_KEY，或显式设置"
+            " VOLC_BIGMODEL_API_KEY / VOLC_ASR_API_KEY。"
         )
     return key
 

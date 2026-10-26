@@ -32,7 +32,7 @@
 
 进程模型：
 
-- `ibus-daemon` 通过组件 XML 中的 `<exec>` 拉起 `run-engine.sh` → `engine.py`。`run-engine.sh` 是环境装配层：加载 `~/.config/environment.d/ibus-voice-ime.conf`、设置全部运行时默认值、必要时从 Bitwarden Secrets Manager（BWS）运行时注入云端后端密钥，然后 `exec` 引擎。
+- `ibus-daemon` 通过组件 XML 中的 `<exec>` 拉起 `run-engine.sh` → `engine.py`。`run-engine.sh` 是环境装配层：加载 `~/.config/environment.d/ibus-voice-ime.conf`、保留显式环境密钥与既有别名，不调用秘密管理器或读取 token 文件，然后 `exec` 引擎。
 - ASR sidecar 是**独立进程**（本地 HTTP，仅绑定 127.0.0.1），首次语音时按需拉起，不随引擎启动。
 - GNOME 全局快捷键（`Ctrl+Alt+V` / `Ctrl+Alt+B` / `Ctrl+Alt+P`）指向 `scripts/voice-toggle.sh [raw]` / `scripts/clipboard-paste.sh`，它们通过引擎的 **Unix domain socket IPC**（`$XDG_RUNTIME_DIR/ibus-voice-ime/voice.sock`）下发指令，不在引擎进程内抢按键。语音命令：`toggle`（主热键；空串 / `hotkey` / `voice` 均为同义别名）与 `toggle-raw`（原文语音输入；别名 `voice-raw`）；另有粘贴命令（`paste` / `paste-prepare` / `paste-file <路径>`，见 `engine.py` 的 `_serve_ipc_connection`）。
 
@@ -102,6 +102,6 @@ Ctrl+Alt+V（toggle：按一次开始，再按一次结束；Ctrl+Alt+B 原文�
 
 ## 配置体系
 
-- **单一事实源**：`~/.config/environment.d/ibus-voice-ime.conf`。`install.sh` 与各 `switch-*` / `setup-*` 脚本写入，`run-engine.sh` 每次启动加载（显式 export 的救援配置优先于文件旧值）。
-- **默认值层**：`run-engine.sh` 对全部 `VOICE_IME_*` 变量给出合理默认，环境文件缺项时引擎仍可运行。
-- **密钥策略**：ASR 云端 Key 不落盘，运行时由 `run-engine.sh` 的 BWS 包装注入到引擎进程（有单元测试守护该策略）。唯一例外是 LLM 云端润色：用户以 0600 权限自持 `~/.config/ibus-voice-ime/llm.json`（`.gitignore` 双保险，绝不入库）。
+- **配置优先级**：显式环境变量 > 用户 `config.json` > `config/defaults.json` > 调用点默认；environment.d 仅兼容旧覆盖，switch 脚本清理旧渠道行。
+- **默认值层**：由统一配置加载器读取仓库默认，不在启动脚本中导出渠道默认覆盖用户配置。
+- **密钥策略**：普通 `config.json` 不存 Key。ASR 使用显式环境/已注入别名；SiliconFlow 也支持 helper 写入的私有 0600 `asr-secrets.json`。LLM 使用私有 0600 `llm.json`。输入法安装/启动/识别不调用 BWS/Bitwarden、不读取其 token 文件；本地 Qwen 缺云凭据仍可启动。
