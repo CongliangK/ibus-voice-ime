@@ -1,4 +1,4 @@
-"""Hermetic ASR credential protocol tests: no network, user files or real TTY."""
+"""Hermetic ASR credential protocol and real controlling-PTY regression tests."""
 from __future__ import annotations
 
 import io
@@ -156,6 +156,58 @@ class CredentialsTest(unittest.TestCase):
         self.path.parent.chmod(0o777)
         self.assertEqual(self.cli("save", stdin="new-fake")[0], 2)
 
+    def test_refuse_ordinary_config_and_own_source_tree_targets(self):
+        ordinary = self.root / 'general-settings.json'
+        ordinary.write_text('{"untouched": true}')
+        os.environ['VOICE_IME_CONFIG'] = str(ordinary)
+        source_snapshot = self.root / 'source-snapshot'
+        own_target = source_snapshot / 'credentials.json'
+        for path in (self.root / 'config.json', ordinary, own_target):
+            with self.subTest(path=path), mock.patch.object(creds, '_ROOT', source_snapshot), mock.patch.dict(os.environ, VOICE_IME_ASR_SECRETS_CONFIG=str(path)):
+                before = path.read_bytes() if path.exists() else None
+                code, out, err = self.cli('save', stdin='fake-private-key')
+                self.assertEqual(code, 2)
+                self.assertEqual(out, '')
+                self.assertNotIn('fake-private-key', err)
+                self.assertEqual(path.read_bytes() if path.exists() else None, before)
+                self.assertEqual(self.cli('status')[:2], (2, '{"status": "invalid", "source": "none"}\n'))
+
+    def test_refuse_other_git_checkouts_and_linked_worktree_markers(self):
+        for kind in ('directory', 'file'):
+            with self.subTest(kind=kind):
+                checkout = self.root / kind
+                checkout.mkdir()
+                marker = checkout / '.git'
+                if kind == 'directory':
+                    marker.mkdir()
+                else:
+                    marker.write_text('gitdir: /test-only/linked-worktree')
+                target = checkout / 'nested/credentials.json'
+                with mock.patch.dict(os.environ, VOICE_IME_ASR_SECRETS_CONFIG=str(target)):
+                    self.assertEqual(self.cli('save', stdin='fake-repo-key')[0], 2)
+                self.assertFalse(target.parent.exists())
+                target.parent.mkdir()
+                target.write_text('{"version": 1, "future": 42}')
+                target.chmod(0o600)
+                before = target.read_bytes()
+                with mock.patch.dict(os.environ, VOICE_IME_ASR_SECRETS_CONFIG=str(target)):
+                    self.assertEqual(self.cli('save', stdin='fake-repo-key')[0], 2)
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_parser_never_echoes_unknown_options_actions_or_providers(self):
+        for args in (('siliconflow', 'configure', '--api-key', 'fake-argv-key'),
+                     ('siliconflow', 'fake-argv-key'), ('fake-argv-key', 'status')):
+            with self.subTest(args=args):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err):
+                    with self.assertRaises(SystemExit) as stopped:
+                        creds.main(args)
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertEqual(out.getvalue(), '')
+                self.assertNotIn('fake-argv-key', err.getvalue())
+                self.assertIn('参数错误', err.getvalue())
+
     def test_atomic_replace_failure_keeps_old_file_and_removes_temp(self):
         self.write({"version": 1, "siliconflow": {"api_key": "fake-old"}})
         before = self.path.read_bytes()
@@ -231,6 +283,102 @@ class OptionalBwsTest(unittest.TestCase):
         with mock.patch.object(bws.subprocess, "run", side_effect=run), mock.patch.object(bws.os, "execv") as execute:
             self.assertEqual(bws.main(["project", "/fake/python", "/fake/engine"]), 7)
             execute.assert_not_called()
+
+
+class CredentialsPtyTest(unittest.TestCase):
+    """Exercise the real /dev/tty and getpass, with stdin deliberately a pipe."""
+
+    def setUp(self):
+        from tests.controlling_tty import ControllingTTY
+        self.tty_driver = ControllingTTY
+        temporary = tempfile.TemporaryDirectory(prefix='credentials-pty-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.path = self.root / '.config/ibus-voice-ime/asr-secrets.json'
+        self.env = {
+            'PATH': os.environ.get('PATH', os.defpath), 'LANG': 'C.UTF-8',
+            'HOME': str(self.root), 'XDG_CONFIG_HOME': str(self.root / '.config'),
+            'XDG_DATA_HOME': str(self.root / '.local/share'),
+            'XDG_CACHE_HOME': str(self.root / '.cache'),
+            'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src'),
+            'PYTHONDONTWRITEBYTECODE': '1',
+        }
+        self.command = [sys.executable, '-m', 'ibus_voice_ime.asr.cloud_credentials',
+                        'siliconflow', 'configure']
+
+    def seed(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps({'version': 1, 'siliconflow': {'api_key': 'fake-old-key'}, 'future': 42}))
+        self.path.chmod(0o600)
+
+    def configure(self, answer, expected):
+        with self.tty_driver(self.command, env=self.env) as tty:
+            tty.expect('API Key（隐藏输入')
+            tty.assert_hidden()
+            self.assertNotIn(b'fake-PTY-key', Path(f'/proc/{tty.process.pid}/cmdline').read_bytes())
+            tty.send(answer)
+            self.assertEqual(tty.finish(), expected, tty.text())
+            self.assertEqual(bytes(tty.output['stdout']), b'')
+            self.assertIn('原凭据未更改' if expected == 130 else
+                          '凭据已安全保存' if answer == b'fake-PTY-key\n' else
+                          '保留已有凭据' if expected == 0 else '未配置', tty.text())
+            self.assertNotIn('fake-PTY-key', tty.text())
+            self.assertNotIn('fake-old-key', tty.text())
+
+    def test_real_controlling_tty_saves_hidden_key(self):
+        self.configure(b'fake-PTY-key\n', 0)
+        data = json.loads(self.path.read_text())
+        self.assertEqual(data, {'version': 1, 'siliconflow': {'api_key': 'fake-PTY-key'}})
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_real_controlling_tty_replaces_key_and_preserves_fields(self):
+        self.seed()
+        self.configure(b'fake-PTY-key\n', 0)
+        self.assertEqual(json.loads(self.path.read_text()),
+                         {'version': 1, 'siliconflow': {'api_key': 'fake-PTY-key'}, 'future': 42})
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+
+    def test_empty_new_key_cancels_without_files(self):
+        self.configure(b'\n', 1)
+        self.assertFalse(self.path.parent.exists())
+
+    def test_enter_interrupt_and_eof_restore_tty_and_preserve_existing_file(self):
+        self.seed()
+        before, identity = self.path.read_bytes(), self.path.stat().st_ino
+        for answer, code in ((b'\n', 0), (b'\x03', 130), (b'\x04', 1)):
+            with self.subTest(answer=answer):
+                self.configure(answer, code)
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertEqual(self.path.stat().st_ino, identity)
+                self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+                self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_no_controlling_tty_does_not_fall_back_to_stdin(self):
+        self.seed()
+        before = self.path.read_bytes()
+        ran = subprocess.run(self.command, input='fake-piped-key\n', text=True, capture_output=True,
+                             env=self.env, start_new_session=True, timeout=5)
+        self.assertEqual(ran.returncode, 1, ran.stderr)
+        self.assertEqual(ran.stdout, '')
+        self.assertIn('无法获取安全终端输入', ran.stderr)
+        self.assertNotIn('fake-piped-key', ran.stderr)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_real_skip_flags_leave_unsafe_target_untouched_without_tty(self):
+        # This must skip before even noticing an intentionally broken target.
+        self.path.parent.mkdir(parents=True)
+        self.path.symlink_to(self.root / 'missing-target')
+        for flag in ('--dry-run', '--non-interactive'):
+            with self.subTest(flag=flag):
+                ran = subprocess.run([*self.command, flag], input='fake-piped-key\n', text=True,
+                                     capture_output=True, env=self.env, start_new_session=True, timeout=5)
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(ran.stdout, '')
+                self.assertNotIn('fake-piped-key', ran.stderr)
+                self.assertTrue(self.path.is_symlink())
+                self.assertFalse((self.root / 'missing-target').exists())
+                self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
 
 if __name__ == "__main__":
