@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import getpass
 import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import stat
 import sys
 import warnings
@@ -154,6 +156,24 @@ class ConfigStore:
                 pass
 
 
+@contextmanager
+def _hidden_input_signals():
+    """Unwind getpass's termios finally on termination; keep caller state."""
+    def cancel(signum, frame):
+        # Raising also interrupts a blocked read; a flag alone could hang.
+        raise KeyboardInterrupt
+
+    previous = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous[signum] = signal.getsignal(signum)
+            signal.signal(signum, cancel)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
 def _ask(tty, label: str, *, present: bool) -> str:
     suffix = "已配置，回车保持" if present else "未设置，回车采用默认/留空"
     print(f"{label} [{suffix}]：", end="", file=sys.stderr, flush=True)
@@ -210,7 +230,7 @@ def main(argv=None) -> int:
                     data[name] = _integer(value, name, llm_cloud_config.MIN_MAX_TOKENS, llm_cloud_config.MAX_MAX_TOKENS)
                 else:
                     data[name] = value
-            with warnings.catch_warnings():
+            with _hidden_input_signals(), warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)
                 key = getpass.getpass("API Key（隐藏输入；回车保留已有 Key，无旧 Key 时不可留空）：", stream=sys.stderr).strip()
             if key:
