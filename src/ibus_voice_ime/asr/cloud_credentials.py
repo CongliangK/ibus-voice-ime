@@ -23,18 +23,45 @@ import warnings
 from ibus_voice_ime import config
 
 _MAX_BYTES = 1048576
+_ROOT = Path(__file__).resolve().parents[3]
 
 
 class CredentialError(RuntimeError):
     """Invalid or unsafe credential storage (messages never contain keys)."""
 
 
+class Parser(argparse.ArgumentParser):
+    def _print_message(self, message, file=None):
+        if message:
+            sys.stderr.write(message)
+
+    def error(self, message):
+        # Unknown options, providers or actions might themselves be credentials.
+        self.exit(2, "参数错误：仅支持 siliconflow status|save|configure、--dry-run、--non-interactive、--help。\n")
+
+
 def _path() -> Path:
     override = os.environ.get("VOICE_IME_ASR_SECRETS_CONFIG")
     if override:
-        return Path(os.path.abspath(os.path.expanduser(override)))
-    root = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(os.path.abspath(root)) / "ibus-voice-ime" / "asr-secrets.json"
+        path = Path(os.path.abspath(os.path.expanduser(override)))
+    else:
+        root = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        path = Path(os.path.abspath(root)) / "ibus-voice-ime" / "asr-secrets.json"
+    try:
+        resolved = path.resolve()
+        ordinary = config.user_config_path().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise CredentialError("凭据路径无效") from exc
+    # Private overrides are not an escape hatch into a tracked checkout or the
+    # ordinary wizard configuration. Check aliases before any read or creation.
+    if (path.is_relative_to(_ROOT) or resolved.is_relative_to(_ROOT)
+            or any(os.path.lexists(parent / ".git")
+                   for candidate in (path, resolved) for parent in candidate.parents)):
+        # A .git file also marks linked worktrees/submodules, not just .git/.
+        raise CredentialError("拒绝将私有 ASR 凭据写入仓库")
+    if path.name == "config.json" or resolved == ordinary:
+        raise CredentialError("拒绝将密钥写入通用向导配置")
+    return path
 
 
 def _key(value: object) -> str:
@@ -177,8 +204,11 @@ def save_siliconflow_api_key(value: str) -> None:
 def _configure() -> int:
     existing, _ = _resolve()
     try:
-        with open("/dev/tty", "r+", encoding="utf-8") as tty:
-            print("硅基流动 API Key 仅保存到 0600 私有凭据文件，不切换后端、不联网。", file=tty)
+        # Text r+ uses a seekable BufferedRandom and fails on real terminals.
+        # This stream only writes prompts; getpass owns its separate /dev/tty
+        # reader and restores echo even on Ctrl-C/EOF. Never read echoed stdin.
+        with open("/dev/tty", "w", encoding="utf-8") as tty:
+            print("硅基流动 API Key 仅保存到 0600 私有凭据文件，不切换后端、不联网。", file=tty, flush=True)
             prompt = "API Key（隐藏输入；回车保留已有凭据）: " if existing else "API Key（隐藏输入；回车取消）: "
             # getpass must never fall back to echoed input.
             with warnings.catch_warnings():
@@ -196,7 +226,7 @@ def _configure() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = Parser(description=__doc__)
     parser.add_argument("provider", choices=["siliconflow"])
     parser.add_argument("action", choices=["status", "save", "configure"])
     parser.add_argument("--dry-run", action="store_true")
