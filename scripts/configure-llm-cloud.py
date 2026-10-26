@@ -71,7 +71,12 @@ class ConfigStore:
     def __init__(self, path: Path):
         self.path = Path(os.path.abspath(path))
         # Do not put a key into a checkout or the general wizard config.
-        if self.path.is_relative_to(ROOT) or self.path.resolve().is_relative_to(ROOT):
+        resolved = self.path.resolve()
+        if (self.path.is_relative_to(ROOT) or resolved.is_relative_to(ROOT)
+                or any(os.path.lexists(parent / ".git")
+                       for candidate in (self.path, resolved) for parent in candidate.parents)):
+            # .git files also mark linked worktrees/submodules, not only .git/.
+            # Match the ASR private-credential boundary for arbitrary checkouts.
             raise SafeError("拒绝将私有 LLM 配置写入仓库。")
         if self.path.name == "config.json" or self.path.resolve() == config.user_config_path().resolve():
             raise SafeError("拒绝将密钥写入通用向导配置。")

@@ -3,7 +3,7 @@
 
 Configuration sources, per-key priority (first hit wins):
 
-1. process environment ``VOICE_IME_*`` (rescue values / BWS injection / debug
+1. process environment ``VOICE_IME_*`` (rescue values / explicit injection / debug
    overrides — keeps full backward compatibility with the env-only era);
 2. the user's sparse override file ``~/.config/ibus-voice-ime/config.json``
    (override its location with ``VOICE_IME_CONFIG``);
@@ -12,7 +12,7 @@ Configuration sources, per-key priority (first hit wins):
    sync with defaults.json).
 
 API keys and other secrets never live in these files; they are injected at
-runtime via environment variables / Bitwarden Secrets Manager (see
+runtime via explicit environment variables or private credential files (see
 run-engine.sh and llm_cloud_config.py for the llm.json connection file).
 
 ``null`` leaves in defaults.json mean "no static default": the value falls
@@ -512,6 +512,11 @@ def env_bool(env_name: str, default: bool, path: str | None = None) -> bool:
     return value
 
 
+def _parse_consent(raw: str) -> bool:
+    """One allowlist for live environment overrides and their persistence."""
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def env_consent(env_name: str, path: str | None = None) -> bool:
     """Fail-closed privacy authorization; do not use legacy bool coercion.
 
@@ -521,7 +526,7 @@ def env_consent(env_name: str, path: str | None = None) -> bool:
     """
     raw = os.environ.get(env_name)
     if raw is not None:
-        return raw.strip().lower() in {"1", "true", "yes", "on"}
+        return _parse_consent(raw)
     return _lookup(_path_for(env_name, path) or "") is True
 
 
@@ -741,7 +746,7 @@ def _cli_init() -> int:
         "_说明": (
             "ibus-voice-ime 用户配置。这里只放需要覆盖默认值的键（参考 config/defaults.json）；"
             "删除某个键即回落默认值。以 _ 开头的键是注释性占位，会被程序忽略。"
-            "API Key 等密钥不要写在这里，仍通过环境变量 / BWS 注入。"
+            "API Key 等密钥不要写在这里，请使用显式环境变量或私有凭据文件。"
         ),
         "asr": {"_可选": "backend: qwen3-asr / mimo-cloud / volc-bigmodel-asr / siliconflow / whisper ..."},
         "llm": {"_可选": "timeout / min_chars / prompts.system 等行为项；连接配置在 llm.json"},
@@ -823,12 +828,12 @@ def _cli_validate() -> int:
                     f"类型不符：{leaf} 期望 {_type_name(default_value)}，实际 {_type_name(user_value)}"
                 )
     # 密钥防御纵深：任何键的值长得像明文 API Key 都要点名——config.json
-    # 从不存放密钥本体（运行时走 env/BWS 注入，见 docs/configuration.md）。
+    # 从不存放密钥本体（运行时走显式 env/私有凭据文件，见 docs/configuration.md）。
     for leaf in _iter_leaves(data):
         value = _lookup_user(data, leaf)
         if isinstance(value, str) and _SECRET_VALUE_RE.match(value.strip()):
             problems.append(
-                f"疑似明文 API Key：{leaf}（config.json 不存放密钥；请改走环境变量/BWS 注入）"
+                f"疑似明文 API Key：{leaf}（config.json 不存放密钥；请使用显式环境变量或私有凭据文件）"
             )
     if problems:
         for index, problem in enumerate(problems, 1):
@@ -895,7 +900,7 @@ def _cli_migrate_env_file(file_name: str) -> int:
         if key not in ENV_MAP:
             kept.append(line)
             if "API_KEY" in key and "API_KEY_SECRET" not in key:
-                report.append(f"{key}：密钥本体不迁入 config（本就不该出现在 env 文件；请改走 BWS/运行时注入）")
+                report.append(f"{key}：密钥本体不迁入 config（本就不该出现在 env 文件；请使用私有凭据文件/显式环境变量）")
             else:
                 report.append(f"{key}：无对应配置键（保留原行，请人工确认）")
             continue
@@ -906,7 +911,12 @@ def _cli_migrate_env_file(file_name: str) -> int:
             report.append(f"{key}：路径型键不迁移（保留在 env 文件，维持自愈层）")
             continue
         reference = _lookup_user(defaults, path)
-        set(path, _coerce_migrate_value(value.strip(), reference))
+        # A privacy permission must not acquire legacy bool's "anything but
+        # false" semantics during installation. Persist denial too: removing an
+        # invalid high-priority env line must not uncover an older JSON grant.
+        migrated_value = (_parse_consent(value) if path == "asr.qwen3.cloud_fallback"
+                          else _coerce_migrate_value(value.strip(), reference))
+        set(path, migrated_value)
         migrated.append(f"{key} → {path}")
     if migrated:
         save()

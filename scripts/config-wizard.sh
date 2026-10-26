@@ -269,9 +269,9 @@ case "$VOICE_PLAN" in
   siliconflow)
     echo "安装完成后用 VOICE_IME_SILICONFLOW_API_KEY='你的密钥' ./scripts/switch-siliconflow-asr.sh 设置；密钥只用于该子进程，向导结果与 config.json 不保存密钥。" >&2 ;;
   mimo-cloud)
-    echo "安装完成后用 VOICE_IME_MIMO_API_KEY='你的密钥' ./scripts/switch-mimo-cloud-asr.sh cn 设置，或通过 BWS 注入 XIAOMI_TOKEN_PLAN_CN_API_KEY；向导不保存密钥。" >&2 ;;
+    echo "安装完成后用 VOICE_IME_MIMO_API_KEY='你的密钥' ./scripts/switch-mimo-cloud-asr.sh cn 设置，或显式设置 XIAOMI_TOKEN_PLAN_CN_API_KEY 环境变量；向导不保存密钥。" >&2 ;;
   volc)
-    echo "安装完成后用 VOICE_IME_VOLC_API_KEY='你的密钥' ./scripts/switch-volc-bigmodel-asr.sh 设置，或通过 BWS 注入 VOLC_BIGMODEL_ASR_API_KEY；向导不保存密钥。" >&2 ;;
+    echo "安装完成后用 VOICE_IME_VOLC_API_KEY='你的密钥' ./scripts/switch-volc-bigmodel-asr.sh 设置，或显式设置 VOLC_BIGMODEL_ASR_API_KEY 环境变量；向导不保存密钥。" >&2 ;;
 esac
 # 只有全部回答有效时才写结果；临时文件为 0600，stdout 不含提示或密钥。
 if [[ -z "${VOICE_IME_WIZARD_RESULT:-}" ]]; then
@@ -303,7 +303,9 @@ result = {
 if plan == 'local-qwen':
     result['pip_index'] = pip_index
     result['pip_index_url'] = pip_index_url if pip_index == 'custom' else ''
-if fallback_answered == '1' and (fallback == 'y' or bool(config.get('asr.qwen3.cloud_fallback', default=False))):
+# Every answered privacy question persists a literal bool, including denial.
+# Otherwise an invalid env override could disappear and expose old JSON true.
+if fallback_answered == '1':
     result['qwen_cloud_fallback'] = fallback == 'y'
     if fallback == 'y':
         result['siliconflow_model'] = siliconflow_model

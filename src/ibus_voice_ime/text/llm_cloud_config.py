@@ -160,7 +160,11 @@ def _validate(data: dict, problems: list[str]) -> dict:
     out["max_tokens"] = max_tokens
 
     max_input_tokens = data.get("max_input_tokens")
-    if "max_input_tokens" in data:
+    if max_input_tokens is None or (isinstance(max_input_tokens, str) and not max_input_tokens.strip()):
+        # Optional: missing/null/blank all mean no input budget, not a broken
+        # connection. Helper blank input remains "keep", not "clear".
+        max_input_tokens = None
+    else:
         # Unlike legacy coercions, do not silently truncate floats or accept bools.
         if isinstance(max_input_tokens, str) and max_input_tokens.strip().isascii() and max_input_tokens.strip().isdigit():
             try:
@@ -168,7 +172,7 @@ def _validate(data: dict, problems: list[str]) -> dict:
             except ValueError:  # Python's integer-string safety limit.
                 max_input_tokens = None
         if type(max_input_tokens) is not int or max_input_tokens <= 0:
-            problems.append("max_input_tokens 需为正整数（输入token保守估算预算，非精确模型分词）；不设限制请省略此字段")
+            problems.append("max_input_tokens 需为正整数（输入token保守估算预算，非精确模型分词）；省略/null/空字符串表示不限制")
             max_input_tokens = None
     out["max_input_tokens"] = max_input_tokens
 

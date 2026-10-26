@@ -164,6 +164,55 @@ class ConfigureLlmCloudTest(unittest.TestCase):
                 self.assertEqual(self.run_main()[0], 1)
             self.assertFalse(path.exists())
 
+    def test_real_tty_rejects_current_other_git_and_linked_worktree_targets(self):
+        from tests.controlling_tty import ControllingTTY
+
+        git_env = dict(self.env, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_AUTHOR_NAME='test', GIT_COMMITTER_NAME='test',
+                       GIT_AUTHOR_EMAIL='test@example.invalid', GIT_COMMITTER_EMAIL='test@example.invalid')
+        other = self.home / 'other-repo'
+        linked = self.home / 'linked-worktree'
+        other.mkdir()
+        for args in (['init', '-b', 'test'], ['commit', '--allow-empty', '-m', 'test'],
+                     ['worktree', 'add', '-b', 'linked', str(linked)]):
+            ran = subprocess.run(['git', '-C', str(other), *args], env=git_env,
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertTrue((other / '.git').is_dir())
+        self.assertTrue((linked / '.git').is_file())
+        targets = (ROOT / 'consent-test-private/llm.json',
+                   other / 'private/llm.json', linked / 'private/llm.json')
+        for target in targets:
+            with self.subTest(target=target):
+                env = dict(self.env, VOICE_IME_LLM_CONFIG=str(target))
+                with ControllingTTY([sys.executable, str(HELPER)], env=env) as tty:
+                    self.assertEqual(tty.finish(), 1, tty.text())
+                    self.assertIn('拒绝将私有 LLM 配置写入仓库', tty.text())
+                    self.assertNotIn('API Key（隐藏输入', tty.text())
+                    self.assertNotIn(VALID['api_key'], tty.text())
+                self.assertFalse(target.parent.exists())
+        # A separate private path still succeeds through the same real terminal.
+        with ControllingTTY([sys.executable, str(HELPER)], env=self.env) as tty:
+            for marker, answer in (('base_url（', 'https://provider.test/v1'), ('model（', 'model-x'),
+                                   ('max_input_tokens 输入', ''), ('max_tokens 输出', '')):
+                tty.expect(marker)
+                tty.send((answer + '\n').encode())
+            tty.expect('API Key（隐藏输入')
+            tty.assert_hidden()
+            tty.send((VALID['api_key'] + '\n').encode())
+            self.assertEqual(tty.finish(), 0, tty.text())
+            self.assertNotIn(VALID['api_key'], tty.text())
+        self.assertEqual(json.loads(self.path.read_text())['api_key'], VALID['api_key'])
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+
+    def test_empty_answers_keep_optional_null_or_blank_input_budget(self):
+        for value in (None, '', ' \t '):
+            with self.subTest(value=value):
+                data = dict(VALID, enabled=False, max_tokens=50000, max_input_tokens=value)
+                self.seed(data)
+                self.assertEqual(self.run_main()[0], 0)
+                self.assertEqual(json.loads(self.path.read_text()), data)
+
     def test_write_failure_keeps_old_file_and_cleans_private_temp(self):
         self.seed(mode=0o640)
         before = self.path.read_bytes()

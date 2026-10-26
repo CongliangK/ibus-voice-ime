@@ -234,7 +234,7 @@ def wizard_defaults() -> dict:
         },
         "postprocess": llm.get("enabled", True) if llm is not None else None,
         "llm_configure": False,
-        "qwen_cloud_fallback": bool(config.get("asr.qwen3.cloud_fallback", default=False)),
+        "qwen_cloud_fallback": config.env_consent("VOICE_IME_QWEN_ASR_CLOUD_FALLBACK"),
         "siliconflow_model": config.get("asr.siliconflow.model") or "FunAudioLLM/SenseVoiceSmall",
         "assets": dict.fromkeys(("rime_ice", "zhwiki", "moegirl", "denoise"), True),
         "pip_index": pip_index,

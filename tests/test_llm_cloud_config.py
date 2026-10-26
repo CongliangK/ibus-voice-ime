@@ -396,8 +396,11 @@ class EndpointResolutionTest(_ConfigFileTest):
             def read(self) -> bytes:
                 return b'{"error":{"message":"model not found"}}'
 
+        error = FakeHttpError()
+        self.addCleanup(error.close)
+
         def fake_urlopen(req, timeout=None):
-            raise FakeHttpError()
+            raise error
 
         with mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
             with self.assertRaises(RuntimeError) as ctx:

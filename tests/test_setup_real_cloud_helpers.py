@@ -250,6 +250,67 @@ class SetupRealCloudHelpersTest(unittest.TestCase):
         self.assertFalse(self.config.exists())
         self.assertEqual(self.read_events(self.boundaries), [])
 
+    def runtime_fallback_uploads(self):
+        # Use the copied runtime under the same isolated HOME after setup exits;
+        # only local inference and cloud transport are mocked, not consent reads.
+        probe = '''import json, sys, wave
+from unittest import mock
+from ibus_voice_ime.asr import voice
+from ibus_voice_ime.asr.qwen_errors import QwenVramError
+path = sys.argv[1]
+with wave.open(path, 'wb') as stream:
+    stream.setnchannels(1); stream.setsampwidth(2); stream.setframerate(16000)
+    stream.writeframes(b'\\0\\0' * 160)
+with mock.patch.object(voice.qwen_asr_runtime, 'selected', return_value=True), \\
+     mock.patch.object(voice.qwen_asr_runtime, 'transcribe', side_effect=QwenVramError('synthetic')), \\
+     mock.patch.object(voice.siliconflow_asr, 'transcribe', return_value='mock cloud') as upload, \\
+     mock.patch.object(voice, '_log'):
+    try:
+        voice._transcribe_with_qwen_asr(path)
+    except QwenVramError:
+        pass
+    print(json.dumps({'uploads': upload.call_count}))
+'''
+        env = dict(self.env, PYTHONPATH=self.env['PYTHONPATH'] + os.pathsep + str(self.repo / 'src'))
+        env.pop('VOICE_IME_QWEN_ASR_CLOUD_FALLBACK', None)
+        ran = subprocess.run([sys.executable, '-c', probe, str(self.base / 'synthetic.wav')],
+                             env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        return json.loads(ran.stdout)['uploads']
+
+    def check_enter_consent(self, value, expected, override=None):
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text(json.dumps({'asr': {'qwen3': {'cloud_fallback': value}}}))
+        # Explicit true may check ready credentials, but must never ask for a key.
+        self.asr.write_text(json.dumps({'version': 1, 'siliconflow': {'api_key': ASR_KEY}}))
+        self.asr.chmod(0o600)
+        if override is not None:
+            self.env['VOICE_IME_QWEN_ASR_CLOUD_FALLBACK'] = override
+        self.audit.write_text('')
+        self.boundaries.write_text('')
+        steps = protocol_ui.SetupCloudUiTest.choices(llm=False, fallback=expected)
+        # Even true is kept with Enter, never explicitly selected by a number.
+        steps = [(prompt, b'\r') for prompt, unused in steps]
+        steps += [('继续执行？', b'y\n')]
+        code, output = self.drive(steps)
+        self.assertEqual(code, 0, output)
+        self.assertIn('可能计费', output)
+        self.assertIs(json.loads(self.selection.read_text())['qwen_cloud_fallback'], expected)
+        self.assertIs(json.loads(self.config.read_text())['asr']['qwen3']['cloud_fallback'], expected)
+        self.assertEqual(self.runtime_fallback_uploads(), int(expected))
+        self.assertNotIn('API Key（隐藏输入', output)
+        self.assertEqual([event['name'] for event in self.read_events(self.boundaries)], ['init.sh'])
+
+    def test_real_setup_enter_preserves_only_literal_true_consent(self):
+        for value in ('false', 'garbage', None, 1, False, True):
+            with self.subTest(value=value):
+                self.check_enter_consent(value, value is True)
+
+    def test_real_setup_enter_persists_denial_over_invalid_high_priority_env(self):
+        for raw in ('', 'garbage'):
+            with self.subTest(raw=raw):
+                self.check_enter_consent(True, False, override=raw)
+
     def test_real_dry_run_decline_and_noninteractive_never_launch_helpers(self):
         for args, steps in ((['--dry-run'], protocol_ui.SetupCloudUiTest.choices()),
                             ([], protocol_ui.SetupCloudUiTest.choices() + [('继续执行？', b'n\n')]),
