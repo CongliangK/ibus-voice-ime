@@ -54,6 +54,7 @@ from typing import Any
 __all__ = [
     "ENV_MAP",
     "env_bool",
+    "env_consent",
     "env_float",
     "env_int",
     "env_str",
@@ -509,6 +510,19 @@ def env_bool(env_name: str, default: bool, path: str | None = None) -> bool:
     if value is None:
         return default
     return value
+
+
+def env_consent(env_name: str, path: str | None = None) -> bool:
+    """Fail-closed privacy authorization; do not use legacy bool coercion.
+
+    Environment overrides accept only 1/true/yes/on (case-insensitive, trimmed).
+    JSON must contain literal true, not numbers, strings or other truthy values.
+    An empty/invalid explicit override denies consent even over JSON true.
+    """
+    raw = os.environ.get(env_name)
+    if raw is not None:
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return _lookup(_path_for(env_name, path) or "") is True
 
 
 def env_int(env_name: str, default: int, path: str | None = None, minimum: int | float | None = None) -> int:

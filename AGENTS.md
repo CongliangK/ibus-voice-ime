@@ -159,6 +159,8 @@ VOICE_IME_QWEN_ASR_VERIFY_TIMEOUT=300 ./scripts/setup-qwen-asr.sh --verify-only
 
 - 识别/预热超时只回收本输入法拥有的 sidecar，外部服务交给其管理者处理；下一次听写可重新启动。总处理 watchdog 恢复 UI 空闲并丢弃迟到结果，可按次设置 `VOICE_IME_PROCESSING_TIMEOUT`（秒，最大 1800）。它不是任意 Python 工作线程的强制取消器。录音停止采用有界读、TERM→KILL→wait 和非管道 stderr 诊断；成功返回前必须封口 WAV。
 - `/health` 的 `idle/ready/error` 区分懒加载/空闲卸载、模型就绪、加载失败；HTTP 200 只代表服务存活。`/warm` 只有模型真正加载成功才返回成功。稳定加载故障会冷却重试；显存不足不缓存，释放显存后可立即再试。
+- Qwen 当次云兜底授权使用独立 fail-closed 读取：`asr.qwen3.cloud_fallback` 只接受 JSON 字面量 `true`；最高优先级 `VOICE_IME_QWEN_ASR_CLOUD_FALLBACK` 只接受 `1/true/yes/on`（忽略大小写、首尾空白）。空串、未知值及非 bool JSON 一律拒绝，不回落较低层的许可；历史 `env_bool` 语义不变。启动 shell 与识别运行期共用此判据。
+- 本地 Qwen 的可选 BWS 凭据获取默认墙钟预算 2 秒；仅环境变量 `VOICE_IME_OPTIONAL_BWS_TIMEOUT` 可设为 0.1–10 秒有限数值，非法值回到 2 秒。BWS 只运行短命凭据导出器，stdout 私有管道、stderr 丢弃，不写密钥临时文件/argv/日志；失败或超时回收独立进程组并 wait，随后只 exec 一次本地 engine。取钥期间正常 TERM/INT 取消同样回收并 wait，但不启动 engine；专属信号处理在取钥结束后恢复，不污染后续 exec。长驻 engine 从不位于该超时进程组中，不受取钥预算限制；超时不读取后续迟到凭据。此预算不改变主云后端原有启动路径，也不是整个启动脚本所有本地准备步骤的总超时。
 
 ## 键盘输入链路（Rime）
 

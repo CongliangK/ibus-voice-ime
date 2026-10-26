@@ -362,7 +362,7 @@ def _transcribe_with_qwen_asr(wav_path: str) -> str | None:
     try:
         text = qwen_asr_runtime.transcribe(wav_path)
     except QwenVramError as local_error:
-        if not config.env_bool("VOICE_IME_QWEN_ASR_CLOUD_FALLBACK", False):
+        if not config.env_consent("VOICE_IME_QWEN_ASR_CLOUD_FALLBACK"):
             raise
         if not _valid_fallback_wav(wav_path):
             raise VoiceError(

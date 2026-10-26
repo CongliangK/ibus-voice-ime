@@ -195,7 +195,7 @@ MIMO_ACTIVE=0
 VOLC_ACTIVE=0
 SILICONFLOW_ACTIVE=0
 SILICONFLOW_OPTIONAL=0
-QWEN_FALLBACK="$("$PYTHON" -c 'from ibus_voice_ime import config; print(int(config.env_bool("VOICE_IME_QWEN_ASR_CLOUD_FALLBACK", False)))' 2>/dev/null || echo 0)"
+QWEN_FALLBACK="$("$PYTHON" -c 'from ibus_voice_ime import config; print(int(config.env_consent("VOICE_IME_QWEN_ASR_CLOUD_FALLBACK")))' 2>/dev/null || echo 0)"
 QWEN_SELECTED="$("$PYTHON" -c 'from ibus_voice_ime.asr import qwen_asr_runtime; print(int(qwen_asr_runtime.selected()))' 2>/dev/null || echo 0)"
 if [[ "$QWEN_SELECTED" == "1" && "$QWEN_FALLBACK" == "1" ]]; then
   SILICONFLOW_OPTIONAL=1

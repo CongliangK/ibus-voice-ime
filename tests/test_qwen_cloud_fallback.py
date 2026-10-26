@@ -188,6 +188,80 @@ class FallbackTest(unittest.TestCase):
         os.environ["VOICE_IME_QWEN_ASR_CLOUD_FALLBACK"] = "0"
         self.assertFalse(config.env_bool("VOICE_IME_QWEN_ASR_CLOUD_FALLBACK", False))
 
+    def test_env_consent_matrix_overrides_json_true_fail_closed(self):
+        (self.root / "config.json").write_text('{"asr":{"qwen3":{"cloud_fallback":true}}}')
+        config.reload()
+        denied = ("", " ", "garbage", "enabled", "2", "-1", "0", "false", "off", "no", "null", "[]", "{}")
+        allowed = ("1", "true", "TRUE", " yes ", "On")
+        for value in (*denied, *allowed):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"VOICE_IME_QWEN_ASR_CLOUD_FALLBACK": value}), mock.patch.object(runtime, "transcribe", side_effect=QwenVramError("preflight", "vram_insufficient")), mock.patch.object(sf, "transcribe", return_value="cloud") as cloud:
+                if value in allowed:
+                    self.assertEqual(voice._transcribe_with_qwen_asr(str(self.audio)), "cloud")
+                    cloud.assert_called_once_with(str(self.audio))
+                else:
+                    with self.assertRaises(QwenVramError):
+                        voice._transcribe_with_qwen_asr(str(self.audio))
+                    cloud.assert_not_called()
+
+    def test_json_consent_requires_literal_true(self):
+        for value in (None, False, "", "garbage", "true", "1", 1, 2, -1, 1.0, [], [True], {}, {"enabled": True}, True):
+            with self.subTest(value=value):
+                (self.root / "config.json").write_text(json.dumps({"asr": {"qwen3": {"cloud_fallback": value}}}))
+                config.reload()
+                with mock.patch.object(runtime, "transcribe", side_effect=QwenVramError("preflight")), mock.patch.object(sf, "transcribe", return_value="cloud") as cloud:
+                    if value is True:
+                        self.assertEqual(voice._transcribe_with_qwen_asr(str(self.audio)), "cloud")
+                        cloud.assert_called_once()
+                    else:
+                        with self.assertRaises(QwenVramError):
+                            voice._transcribe_with_qwen_asr(str(self.audio))
+                        cloud.assert_not_called()
+
+    def test_real_loopback_receives_audio_only_after_explicit_consent(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"text":"cloud"}')
+
+            def log_message(self, *_args):
+                pass
+
+        http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        os.environ.update({
+            "VOICE_IME_SILICONFLOW_API_KEY": "fake-key",
+            "VOICE_IME_SILICONFLOW_BASE_URL": f"http://127.0.0.1:{http.server_port}/v1",
+        })
+        try:
+            for value in ("", "garbage", "2", "1"):
+                with self.subTest(value=value), mock.patch.dict(os.environ, {"VOICE_IME_QWEN_ASR_CLOUD_FALLBACK": value}), mock.patch.object(runtime, "transcribe", side_effect=QwenVramError("preflight", "vram_insufficient")):
+                    before = len(received)
+                    if value == "1":
+                        self.assertEqual(voice._transcribe_with_qwen_asr(str(self.audio)), "cloud")
+                        self.assertEqual(len(received), before + 1)
+                        self.assertIn(self.audio.read_bytes(), received[-1])
+                    else:
+                        with self.assertRaises(QwenVramError):
+                            voice._transcribe_with_qwen_asr(str(self.audio))
+                        self.assertEqual(len(received), before)
+        finally:
+            http.shutdown()
+            http.server_close()
+            thread.join(timeout=2)
+
+    def test_legacy_env_bool_semantics_are_unchanged(self):
+        for value in ("", "garbage", "2"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"LEGACY_FLAG": value}):
+                self.assertTrue(config.env_bool("LEGACY_FLAG", False))
+                self.assertFalse(config.env_consent("LEGACY_FLAG"))
+
     def test_one_upload_then_next_utterance_local_first_without_config_mutation(self):
         os.environ["VOICE_IME_QWEN_ASR_CLOUD_FALLBACK"] = "1"
         before = dict(os.environ)
