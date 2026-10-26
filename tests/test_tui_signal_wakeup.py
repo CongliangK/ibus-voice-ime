@@ -1,5 +1,6 @@
 """真实 PTY 上的信号/read 入口边界与调用方状态恢复回归。"""
 import errno
+import fcntl
 import io
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import pty
 import runpy
 import select
 import signal
+import struct
 import subprocess
 import sys
 import termios
@@ -64,7 +66,8 @@ sys.exit(rc)
         process = None
         try:
             saved = termios.tcgetattr(slave)
-            termios.tcsetwinsize(slave, (24, 30))
+            # tcsetwinsize 从 Python 3.11 才提供；CI 的 3.10 使用相同 ioctl。
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 30, 0, 0))
             args = ["--capture"] if capture else ["--", "第一项", "第二项"]
             process = subprocess.Popen(
                 [sys.executable, "-c", wrapper, str(SELECTOR), boundary, *args],
