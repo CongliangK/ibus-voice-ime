@@ -103,8 +103,18 @@ class ConfigureLlmCloudTest(unittest.TestCase):
             before = self.path.read_bytes()
             self.assertEqual(self.run_main(f"\n\n{answer}\n\n")[0], 1)
             self.assertEqual(self.path.read_bytes(), before)
-        self.assertEqual(self.run_main("\n\n\n8193\n")[0], 1)
-        self.assertEqual(self.path.read_bytes(), before)
+        for answer in ("15", "65537", "999999999", "2.5", "50000.0", "true", "-1", "1e4", "５００００"):
+            with self.subTest(max_tokens=answer):
+                self.assertEqual(self.run_main(f"\n\n\n{answer}\n")[0], 1)
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+
+    def test_output_budget_boundary_values_saved_without_clamping(self):
+        for value in (16, 8192, 8193, 50000, 65536):
+            with self.subTest(max_tokens=value):
+                self.seed()
+                self.assertEqual(self.run_main(f"\n\n\n{value}\n")[0], 0)
+                self.assertEqual(json.loads(self.path.read_text())["max_tokens"], value)
 
     def test_cancellation_preserves_old_file(self):
         self.seed()
@@ -206,7 +216,9 @@ class ConfigureLlmCloudTest(unittest.TestCase):
             self.assertEqual(ran.stdout, "")
             self.assertNotIn("fake-private-key", ran.stderr)
 
-    def test_real_tty_works_with_piped_stdin_and_key_absent_from_argv_and_echo(self):
+    def test_real_tty_large_budgets_to_private_config_loader_and_http_payload(self):
+        from ibus_voice_ime.text import llm_cloud_config, llm_postprocess
+
         import fcntl
         import pty
         import termios
@@ -229,8 +241,8 @@ class ConfigureLlmCloudTest(unittest.TestCase):
                 self.assertTrue(chunk, output.decode(errors="replace"))
                 output.extend(chunk)
         try:
-            for marker, answer in (("base_url（", "https://provider.test/v1"), ("model（", "model-x"),
-                                   ("max_input_tokens 输入", "4096"), ("max_tokens 输出", "512")):
+            for marker, answer in (("base_url（", "https://provider.test/v1"), ("model（", "glm-5.3"),
+                                   ("max_input_tokens 输入", "50000"), ("max_tokens 输出", "50000")):
                 prompt(marker)
                 os.write(master, (answer + "\n").encode())
             prompt("API Key（隐藏输入")
@@ -248,7 +260,38 @@ class ConfigureLlmCloudTest(unittest.TestCase):
                 except OSError:
                     break
             self.assertNotIn(VALID["api_key"].encode(), echoed)
-            self.assertEqual(json.loads(self.path.read_text())["api_key"], VALID["api_key"])
+            saved = json.loads(self.path.read_text())
+            self.assertEqual(saved["api_key"], VALID["api_key"])
+            self.assertEqual(saved["max_input_tokens"], 50000)
+            self.assertEqual(saved["max_tokens"], 50000)
+            self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+            cloud = llm_cloud_config.load()
+            self.assertIsNotNone(cloud)
+            self.assertEqual(cloud.model, "glm-5.3")
+            self.assertEqual(cloud.max_input_tokens, 50000)
+            self.assertEqual(cloud.max_tokens, 50000)
+            text = "完整听写内容与末尾都应保留" * 100
+            body = json.dumps({"choices": [{"message": {"content": "完整整理结果"}, "finish_reason": "stop"}]}).encode()
+            with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(body)) as send, \
+                 mock.patch.object(llm_postprocess, "_log"):
+                self.assertEqual(llm_postprocess.refine_with_fallback(text), "完整整理结果")
+            send.assert_called_once()
+            request = send.call_args.args[0]
+            self.assertEqual(request.full_url, "https://provider.test/v1/chat/completions")
+            payload = json.loads(request.data)
+            self.assertEqual(payload["model"], "glm-5.3")
+            self.assertEqual(payload["max_tokens"], 50000)
+            self.assertNotIn("max_input_tokens", payload)
+            self.assertIn(text, payload["messages"][-1]["content"])
+            self.assertFalse(payload["stream"])
+            # Same configured 50000 budget still rejects full-message UTF-8
+            # overages locally, preserving all text without HTTP or logging.
+            over_budget = text * 20 + "末尾验收标记"
+            with mock.patch("urllib.request.urlopen") as send, \
+                 mock.patch.object(llm_postprocess, "_log") as log:
+                self.assertEqual(llm_postprocess.refine_with_fallback(over_budget), over_budget)
+            send.assert_not_called()
+            log.assert_not_called()
         finally:
             if proc.poll() is None:
                 proc.kill()

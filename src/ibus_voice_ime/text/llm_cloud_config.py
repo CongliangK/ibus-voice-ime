@@ -44,6 +44,10 @@ from pathlib import Path
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_TEMPERATURE = 0.1
 DEFAULT_MAX_TOKENS = 1024
+# Local guard against accidental runaway output/cost, not a provider capability
+# claim. Explicit large budgets (e.g. 50000) must reach the API unchanged.
+MIN_MAX_TOKENS = 16
+MAX_MAX_TOKENS = 65536
 DEFAULT_MIN_CHARS = 50
 
 _PLACEHOLDER_MARKERS = ("填入", "填上", "your-api-key", "your-model", "REPLACE", "在这里", "example")
@@ -142,14 +146,17 @@ def _validate(data: dict, problems: list[str]) -> dict:
     out["temperature"] = temperature
 
     max_tokens = data.get("max_tokens", DEFAULT_MAX_TOKENS)
-    try:
-        max_tokens = int(max_tokens)
-    except (TypeError, ValueError):
-        problems.append(f"max_tokens 需为整数，当前：{data.get('max_tokens')!r}")
+    # Match the helper/input-budget integer rules: no float truncation or bools.
+    if isinstance(max_tokens, str) and max_tokens.strip().isascii() and max_tokens.strip().isdigit():
+        try:
+            max_tokens = int(max_tokens)
+        except ValueError:  # Python's integer-string safety limit.
+            max_tokens = None
+    if type(max_tokens) is not int:
+        problems.append("max_tokens 需为整数")
         max_tokens = DEFAULT_MAX_TOKENS
-    else:
-        if not 16 <= max_tokens <= 8192:
-            problems.append(f"max_tokens 超出合理范围 [16, 8192]，当前：{max_tokens}")
+    elif not MIN_MAX_TOKENS <= max_tokens <= MAX_MAX_TOKENS:
+        problems.append(f"max_tokens 超出本地允许范围 [{MIN_MAX_TOKENS}, {MAX_MAX_TOKENS}]，不代表服务商支持此范围")
     out["max_tokens"] = max_tokens
 
     max_input_tokens = data.get("max_input_tokens")
