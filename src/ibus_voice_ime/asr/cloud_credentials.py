@@ -9,6 +9,7 @@ Missing/cancelled configure exits 1, invalid/unsafe input exits 2, Ctrl-C 130.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import copy
 import getpass
 import json
@@ -16,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import stat
 import sys
 import warnings
@@ -201,6 +203,24 @@ def save_siliconflow_api_key(value: str) -> None:
             os.close(fd)
 
 
+@contextmanager
+def _hidden_input_signals():
+    """Unwind getpass's termios finally on termination; keep caller state."""
+    def cancel(signum, frame):
+        # Raising also interrupts a blocked read; a flag alone could hang.
+        raise KeyboardInterrupt
+
+    previous = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous[signum] = signal.getsignal(signum)
+            signal.signal(signum, cancel)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
 def _configure() -> int:
     existing, _ = _resolve()
     try:
@@ -211,7 +231,7 @@ def _configure() -> int:
             print("硅基流动 API Key 仅保存到 0600 私有凭据文件，不切换后端、不联网。", file=tty, flush=True)
             prompt = "API Key（隐藏输入；回车保留已有凭据）: " if existing else "API Key（隐藏输入；回车取消）: "
             # getpass must never fall back to echoed input.
-            with warnings.catch_warnings():
+            with _hidden_input_signals(), warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)
                 value = getpass.getpass(prompt, stream=tty)
     except (OSError, EOFError, getpass.GetPassWarning):
