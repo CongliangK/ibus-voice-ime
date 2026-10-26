@@ -332,11 +332,54 @@ def _transcribe_with_faster_whisper(wav_path: str) -> str | None:
     return text
 
 
+def _valid_fallback_wav(wav_path: str) -> bool:
+    """Check the recording header and first/last PCM frame, not the full audio.
+
+    Local recording produces WAV. Keep this conservative validation specific to
+    Qwen's upload fallback; primary cloud ASR still supports its other formats.
+    Seeking to the declared last frame also rejects truncated data chunks.
+    """
+    try:
+        with wave.open(wav_path, "rb") as recording:
+            frames = recording.getnframes()
+            frame_bytes = recording.getnchannels() * recording.getsampwidth()
+            if frames <= 0 or frame_bytes <= 0 or frame_bytes > 32 or recording.getframerate() <= 0:
+                return False
+            if len(recording.readframes(1)) != frame_bytes:
+                return False
+            recording.setpos(frames - 1)
+            return len(recording.readframes(1)) == frame_bytes
+    except (OSError, EOFError, ValueError, wave.Error):
+        return False
+
+
 def _transcribe_with_qwen_asr(wav_path: str) -> str | None:
     if not qwen_asr_runtime.selected():
         return None
     started = time.monotonic()
-    text = qwen_asr_runtime.transcribe(wav_path)
+    from ibus_voice_ime.asr.qwen_errors import QwenVramError
+
+    try:
+        text = qwen_asr_runtime.transcribe(wav_path)
+    except QwenVramError as local_error:
+        if not config.env_bool("VOICE_IME_QWEN_ASR_CLOUD_FALLBACK", False):
+            raise
+        if not _valid_fallback_wav(wav_path):
+            raise VoiceError(
+                f"本地 Qwen 显存不足 [{local_error.error_code}]；录音 WAV 损坏、为空或不可读，未上传。"
+            ) from None
+        # One opt-in request for this utterance only. No selector/config writes,
+        # sidecar restarts or retry loop; the next utterance tries local first.
+        _log(f"ASR Qwen CUDA memory failure [{local_error.error_code}]; trying SiliconFlow once")
+        try:
+            return siliconflow_asr.transcribe(wav_path)
+        except Exception as cloud_error:
+            # Do not log exception bodies: providers can echo key/audio/text.
+            raise VoiceError(
+                f"本地 Qwen 显存不足 [{local_error.error_code}]；硅基流动当次兜底失败："
+                + (cloud_error.summary if isinstance(cloud_error, siliconflow_asr.SiliconFlowError)
+                   else "请检查 API Key、网络及云端模型配置。")
+            ) from None
     elapsed = time.monotonic() - started
     _log(
         f"ASR transcribed with Qwen3-ASR model={qwen_asr_runtime.model_id()} "

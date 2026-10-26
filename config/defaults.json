@@ -6,6 +6,7 @@
     "sidecar_max_body_bytes": 1048576,
     "qwen3": {
       "enabled": false,
+      "cloud_fallback": false,
       "host": "127.0.0.1",
       "port": 18081,
       "python": "",

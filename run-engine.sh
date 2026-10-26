@@ -194,6 +194,12 @@ ASR_BACKEND_LC="${ASR_BACKEND_LC,,}"
 MIMO_ACTIVE=0
 VOLC_ACTIVE=0
 SILICONFLOW_ACTIVE=0
+SILICONFLOW_OPTIONAL=0
+QWEN_FALLBACK="$("$PYTHON" -c 'from ibus_voice_ime import config; print(int(config.env_bool("VOICE_IME_QWEN_ASR_CLOUD_FALLBACK", False)))' 2>/dev/null || echo 0)"
+QWEN_SELECTED="$("$PYTHON" -c 'from ibus_voice_ime.asr import qwen_asr_runtime; print(int(qwen_asr_runtime.selected()))' 2>/dev/null || echo 0)"
+if [[ "$QWEN_SELECTED" == "1" && "$QWEN_FALLBACK" == "1" ]]; then
+  SILICONFLOW_OPTIONAL=1
+fi
 if [[ -z "${VOICE_IME_MIMO_API_KEY:-${MIMO_API_KEY:-}}" ]] && \
    [[ "$ASR_BACKEND_LC" == "mimo-cloud" || "$ASR_BACKEND_LC" == "mimo-cloud-asr" || "$ASR_BACKEND_LC" == "mimo-api" || "$ASR_BACKEND_LC" == "mimo-api-asr" || "$ASR_BACKEND_LC" == "mimo-tokenplan-asr" || "${VOICE_IME_MIMO_CLOUD_ASR:-0}" == "1" ]]; then
   MIMO_ACTIVE=1
@@ -203,7 +209,7 @@ if [[ -z "${VOICE_IME_VOLC_API_KEY:-${VOLC_BIGMODEL_API_KEY:-${VOLC_ASR_API_KEY:
   VOLC_ACTIVE=1
 fi
 if [[ -z "${VOICE_IME_SILICONFLOW_API_KEY:-${SILICONFLOW_API_KEY:-}}" ]] && \
-   [[ "$ASR_BACKEND_LC" == "siliconflow" || "$ASR_BACKEND_LC" == "siliconflow-asr" || "$ASR_BACKEND_LC" == "sf-asr" || "${VOICE_IME_SILICONFLOW_ASR:-0}" == "1" ]]; then
+   [[ "$ASR_BACKEND_LC" == "siliconflow" || "$ASR_BACKEND_LC" == "siliconflow-asr" || "$ASR_BACKEND_LC" == "sf-asr" || "${VOICE_IME_SILICONFLOW_ASR:-0}" == "1" || "$SILICONFLOW_OPTIONAL" == "1" ]]; then
   SILICONFLOW_ACTIVE=1
 fi
 if [[ "$MIMO_ACTIVE" == "1" || "$VOLC_ACTIVE" == "1" || "$SILICONFLOW_ACTIVE" == "1" ]]; then
@@ -219,6 +225,12 @@ if [[ "$MIMO_ACTIVE" == "1" || "$VOLC_ACTIVE" == "1" || "$SILICONFLOW_ACTIVE" ==
     fi
     BWS_PROJECT_ID="${VOICE_IME_BWS_PROJECT_ID:-${BWS_PI_PROJECT_ID:-}}"
     if [[ -n "${BWS_ACCESS_TOKEN:-}" && -n "$BWS_PROJECT_ID" ]]; then
+      if [[ "$SILICONFLOW_OPTIONAL" == "1" ]]; then
+        # Optional credentials must not make local Qwen depend on BWS uptime.
+        # The resolver reads the configured injected env name directly; no key
+        # values or untrusted secret names are interpolated into shell code.
+        exec "$PYTHON" -m ibus_voice_ime.asr.cloud_bws_wrapper "$BWS_PROJECT_ID" "$PYTHON" "$ENGINE" "$@"
+      fi
       PY_CMD=("$PYTHON" "$ENGINE" "$@")
       printf -v PY_CMD_Q '%q ' "${PY_CMD[@]}"
       # Build the in-wrapper env injection lines for each active backend.
@@ -236,7 +248,11 @@ if [[ "$MIMO_ACTIVE" == "1" || "$VOLC_ACTIVE" == "1" || "$SILICONFLOW_ACTIVE" ==
       fi
       if [[ "$SILICONFLOW_ACTIVE" == "1" ]]; then
         SILICONFLOW_SECRET="$("$PYTHON" -m ibus_voice_ime.config get asr.siliconflow.api_key_secret 2>/dev/null || echo SILICONFLOW_API_KEY)"
-        BWS_INJECT+="if [[ -z \"\${VOICE_IME_SILICONFLOW_API_KEY:-}\" && -n \"\${${SILICONFLOW_SECRET}:-}\" ]]; then export VOICE_IME_SILICONFLOW_API_KEY=\"\${${SILICONFLOW_SECRET}}\"; fi; "
+        if [[ "$SILICONFLOW_SECRET" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+          BWS_INJECT+="if [[ -z \"\${VOICE_IME_SILICONFLOW_API_KEY:-}\" && -n \"\${${SILICONFLOW_SECRET}:-}\" ]]; then export VOICE_IME_SILICONFLOW_API_KEY=\"\${${SILICONFLOW_SECRET}}\"; fi; "
+        else
+          echo "SiliconFlow api_key_secret 不是合法环境变量名；忽略注入。" >&2
+        fi
       fi
       exec bws run --project-id "$BWS_PROJECT_ID" --shell bash -- "
 ${BWS_INJECT}

@@ -1,0 +1,231 @@
+"""Private ASR credentials; never put keys in ordinary config or argv.
+
+CLI: ``python -m ibus_voice_ime.asr.cloud_credentials siliconflow
+status|save|configure``. Status emits only {status, source}, exit 0/1/2 for
+ready/missing/invalid. Save reads stdin only. Configure owns its hidden TTY
+input; --dry-run/--non-interactive skip before touching the filesystem/TTY.
+Missing/cancelled configure exits 1, invalid/unsafe input exits 2, Ctrl-C 130.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import sys
+import warnings
+
+from ibus_voice_ime import config
+
+_MAX_BYTES = 1048576
+
+
+class CredentialError(RuntimeError):
+    """Invalid or unsafe credential storage (messages never contain keys)."""
+
+
+def _path() -> Path:
+    override = os.environ.get("VOICE_IME_ASR_SECRETS_CONFIG")
+    if override:
+        return Path(os.path.abspath(os.path.expanduser(override)))
+    root = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(os.path.abspath(root)) / "ibus-voice-ime" / "asr-secrets.json"
+
+
+def _key(value: object) -> str:
+    if not isinstance(value, str):
+        raise CredentialError("API Key 格式无效")
+    value = value.strip()
+    if len(value) > 16384 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+        raise CredentialError("API Key 格式无效")
+    return value
+
+
+def _parent_fd(path: Path, *, create: bool = False) -> int:
+    """Walk using directory descriptors: refuse symlinks, including ancestors."""
+    fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parent.parts[1:]:
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=fd)
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o022:
+            raise CredentialError("凭据目录必须归当前用户所有且不可被其他用户写入")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_at(fd: int, name: str) -> tuple[dict, tuple[int, int] | None]:
+    try:
+        secret_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except FileNotFoundError:
+        return {"version": 1}, None
+    with os.fdopen(secret_fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            raise CredentialError("凭据必须是当前用户所有的 0600 私有普通文件（无链接）")
+        raw = stream.read(_MAX_BYTES + 1)
+    if len(raw) > _MAX_BYTES:
+        raise CredentialError("凭据文件过大")
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise CredentialError("凭据 JSON 无效") from exc
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+        raise CredentialError("凭据文件版本无效（需要 version:1）")
+    provider = data.get("siliconflow", {})
+    if not isinstance(provider, dict):
+        raise CredentialError("SiliconFlow 凭据结构无效")
+    if "api_key" in provider:
+        _key(provider["api_key"])
+    return data, (info.st_dev, info.st_ino)
+
+
+def _read_file() -> dict:
+    path = _path()
+    try:
+        fd = _parent_fd(path)
+    except FileNotFoundError:
+        return {"version": 1}
+    except OSError as exc:
+        raise CredentialError("无法安全读取凭据目录") from exc
+    try:
+        return _read_at(fd, path.name)[0]
+    except OSError as exc:
+        raise CredentialError("无法安全读取凭据文件") from exc
+    finally:
+        os.close(fd)
+
+
+def _resolve() -> tuple[str, str]:
+    for name in ("VOICE_IME_SILICONFLOW_API_KEY", "SILICONFLOW_API_KEY"):
+        if os.environ.get(name, "").strip():
+            return _key(os.environ[name]), "env"
+    name = config.env_str("VOICE_IME_SILICONFLOW_API_KEY_SECRET", "SILICONFLOW_API_KEY") or ""
+    if name and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        raise CredentialError("api_key_secret 必须是合法环境变量名")
+    if name and os.environ.get(name, "").strip():
+        return _key(os.environ[name]), "secret_env"
+    value = _read_file().get("siliconflow", {}).get("api_key", "")
+    key = _key(value)
+    return key, "file" if key else "none"
+
+
+def resolve_siliconflow_api_key() -> str:
+    """Explicit aliases > configured injected environment secret > private file.
+
+    Return '' if unconfigured; raise CredentialError for invalid/unsafe data.
+    Never fetch BWS or access the network here; run-engine handles injection.
+    """
+    return _resolve()[0]
+
+
+def save_siliconflow_api_key(value: str) -> None:
+    """Atomically save a key as 0600, preserving all unknown private fields."""
+    value = _key(value)
+    if not value:
+        raise CredentialError("API Key 不能为空")
+    path = _path()
+    fd = None
+    temp = ".asr-secrets-" + secrets.token_hex(12)
+    try:
+        fd = _parent_fd(path, create=True)
+        data, identity = _read_at(fd, path.name)
+        original = copy.deepcopy(data)
+        data.setdefault("siliconflow", {})["api_key"] = value
+        raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(raw) > _MAX_BYTES:
+            raise CredentialError("凭据文件过大")
+        out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        with os.fdopen(out, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Refuse changed/replaced targets rather than clobbering concurrent data.
+        current, now = _read_at(fd, path.name)
+        if now != identity or current != original:
+            raise CredentialError("凭据文件已被其他进程更改，请重试")
+        os.replace(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+        os.fsync(fd)
+    except OSError as exc:
+        raise CredentialError("无法安全保存凭据文件") from exc
+    finally:
+        if fd is not None:
+            try:
+                os.unlink(temp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            os.close(fd)
+
+
+def _configure() -> int:
+    existing, _ = _resolve()
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as tty:
+            print("硅基流动 API Key 仅保存到 0600 私有凭据文件，不切换后端、不联网。", file=tty)
+            prompt = "API Key（隐藏输入；回车保留已有凭据）: " if existing else "API Key（隐藏输入；回车取消）: "
+            # getpass must never fall back to echoed input.
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                value = getpass.getpass(prompt, stream=tty)
+    except (OSError, EOFError, getpass.GetPassWarning):
+        print("未配置：无法获取安全终端输入。", file=sys.stderr)
+        return 1
+    if not value.strip():
+        print("已保留已有凭据。" if existing else "未配置：已取消。", file=sys.stderr)
+        return 0 if existing else 1
+    save_siliconflow_api_key(value)
+    print("凭据已安全保存。", file=sys.stderr)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("provider", choices=["siliconflow"])
+    parser.add_argument("action", choices=["status", "save", "configure"])
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--non-interactive", action="store_true")
+    args = parser.parse_args(argv)
+    if args.action == "configure" and (args.dry_run or args.non_interactive):
+        print("跳过凭据交互（dry-run/non-interactive）。", file=sys.stderr)
+        return 0
+    try:
+        if args.action == "status":
+            key, source = _resolve()
+            print(json.dumps({"status": "ready" if key else "missing", "source": source}))
+            return 0 if key else 1
+        if args.action == "save":
+            value = sys.stdin.read(16386)
+            save_siliconflow_api_key(value)
+            print("凭据已安全保存。", file=sys.stderr)
+            return 0
+        return _configure()
+    except CredentialError:
+        if args.action == "status":
+            print(json.dumps({"status": "invalid", "source": "none"}))
+        else:
+            print("凭据无效或文件不安全；请检查 version:1、0600 权限及文件所有者。", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("已取消；原凭据未更改。", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

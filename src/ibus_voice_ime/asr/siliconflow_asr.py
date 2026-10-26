@@ -12,17 +12,18 @@ multipart/form-data request with exactly two fields — ``file`` (binary audio,
 免费档有 RPM/TPM 限流。``api.siliconflow.cn`` 大陆可直连，无需代理。
 
 Authentication uses a single ``Authorization: Bearer {API_KEY}`` header.
-The key must not be persisted in config files; it is injected at runtime
-from Bitwarden Secrets Manager by ``run-engine.sh`` (see
-``VOICE_IME_SILICONFLOW_API_KEY_SECRET``).
+Keys resolve from explicit environment variables, injected BWS secrets or a
+0600 private ASR credentials file; never from ordinary config.json.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 
 from ibus_voice_ime import config
+from ibus_voice_ime.asr.cloud_credentials import resolve_siliconflow_api_key
 import urllib.error
 import urllib.request
 import uuid
@@ -73,12 +74,7 @@ def model_id() -> str:
 
 
 def _api_key() -> str:
-    key = (
-        os.environ.get("VOICE_IME_SILICONFLOW_API_KEY")
-        or os.environ.get("SILICONFLOW_API_KEY")
-        or ""
-    )
-    key = key.strip()
+    key = resolve_siliconflow_api_key()
     if not key:
         raise RuntimeError(
             "未设置硅基流动 API Key：请到 https://cloud.siliconflow.cn 控制台创建 API Key，"
@@ -153,6 +149,14 @@ def _http_error_message(code: int, detail: str, retry_after: str = "") -> str:
     return f"硅基流动 ASR 请求失败 HTTP {code}：{detail}"
 
 
+class SiliconFlowError(RuntimeError):
+    """Cloud error with a non-sensitive summary for fallback diagnostics."""
+
+    def __init__(self, message: str, summary: str = "硅基流动调用失败，请检查凭据、网络和模型配置。") -> None:
+        super().__init__(message)
+        self.summary = summary
+
+
 def transcribe(wav_path: str) -> str:
     path = Path(wav_path)
     if not path.exists():
@@ -168,13 +172,15 @@ def transcribe(wav_path: str) -> str:
             "（如 VOICE_IME_MAX_RECORD_SECONDS=120）后重试。"
         )
 
+    key = _api_key()  # Never open a request without a configured credential.
     model = model_id()
     body, boundary = _multipart_body(model, audio_bytes, path.name, _mime_type(path))
     headers = {
         "Content-Type": f"multipart/form-data; boundary={boundary}",
-        "Authorization": f"Bearer {_api_key()}",
+        "Authorization": f"Bearer {key}",
     }
     timeout = config.env_float("VOICE_IME_SILICONFLOW_TIMEOUT", 120.0)
+    timeout = min(1800.0, max(0.1, timeout)) if math.isfinite(timeout) and timeout > 0 else 120.0
     req = urllib.request.Request(_transcribe_url(), data=body, headers=headers, method="POST")
     started = time.monotonic()
     try:
@@ -183,24 +189,31 @@ def transcribe(wav_path: str) -> str:
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            detail = exc.read(65536).decode("utf-8", errors="replace").replace(key, "[REDACTED]")[:300]
         except Exception:
             pass
         # 429 限流时透传服务端 Retry-After（秒），便于用户判断等待时长。
         retry_after = ""
         if exc.code == 429 and exc.headers is not None:
-            retry_after = (exc.headers.get("Retry-After") or "").strip()
-        raise RuntimeError(_http_error_message(exc.code, detail, retry_after)) from exc
+            raw_retry = (exc.headers.get("Retry-After") or "").strip()
+            retry_after = raw_retry if raw_retry.isascii() and raw_retry.isdigit() and len(raw_retry) <= 10 else ""
+        raise SiliconFlowError(
+            _http_error_message(exc.code, detail, retry_after),
+            _http_error_message(exc.code, "", retry_after),
+        ) from None
     except urllib.error.URLError as exc:
         # 非 HTTP 错误：DNS 解析失败/连接超时/SSL 握手失败等。
         raise RuntimeError(
-            f"硅基流动 ASR 网络请求失败（{exc.reason}）：请检查网络/代理设置；"
+            "硅基流动 ASR 网络请求失败：请检查网络/代理设置；"
             "api.siliconflow.cn 大陆可直连，一般无需代理。"
         ) from exc
     try:
         parsed = json.loads(response_body)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"硅基流动 ASR 返回非 JSON 结果：{response_body[:300]}") from exc
+        raise SiliconFlowError(
+            f"硅基流动 ASR 返回非 JSON 结果：{response_body.replace(key, '[REDACTED]')[:300]}",
+            "硅基流动 ASR 返回非 JSON 结果。",
+        ) from None
     text = str(parsed.get("text", "")).strip() if isinstance(parsed, dict) else ""
     if not text:
         raise RuntimeError("SiliconFlow ASR 返回空结果（可能录制到静音）")
