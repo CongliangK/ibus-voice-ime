@@ -55,6 +55,7 @@ class _TempUserConfig(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="ime-config-test-")
+        self.addCleanup(self._tmp.cleanup)
         self.config_path = Path(self._tmp.name) / "config.json"
         patcher = mock.patch.dict(os.environ, {"VOICE_IME_CONFIG": str(self.config_path)})
         patcher.start()

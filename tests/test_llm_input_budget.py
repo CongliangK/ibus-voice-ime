@@ -55,11 +55,67 @@ class LlmInputBudgetTest(unittest.TestCase):
         for value in (1, 16384, "2048"):
             self.seed(max_input_tokens=value)
             self.assertEqual(cloud.load().max_input_tokens, int(value))
-        for value in (None, 0, -1, True, False, 4.5, 4.0, "4.5", "", "9" * 5000, {}, []):
+        for value in (None, "", " \t\n "):
+            self.seed(max_input_tokens=value)
+            cfg, problems = cloud.load_report()
+            self.assertEqual(problems, [])
+            self.assertIsNotNone(cfg)
+            self.assertIsNone(cfg.max_input_tokens)
+        for value in (0, -1, True, False, 4.5, 4.0, "4.5", "garbage", "9" * 5000, {}, []):
             self.seed(max_input_tokens=value)
             cfg, problems = cloud.load_report()
             self.assertIsNone(cfg, repr(value))
             self.assertTrue(any("max_input_tokens" in p for p in problems))
+
+    def test_optional_empty_budget_loader_to_real_loopback_payload(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *unused):
+                pass
+
+            def do_POST(self):
+                requests.append((self.path, json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
+                body = json.dumps({'choices': [{'message': {'content': '完整回环结果'},
+                                                 'finish_reason': 'stop'}]}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            endpoint = f'http://127.0.0.1:{server.server_port}/v1'
+            # Missing/null/empty/whitespace all send complete messages. Both
+            # old default 1024 and explicitly configured 50000 stay unchanged.
+            for options in ({}, {'max_input_tokens': None}, {'max_input_tokens': ''},
+                            {'max_input_tokens': ' \t\n '},
+                            {'max_input_tokens': 50000, 'max_tokens': 50000}):
+                with self.subTest(options=options):
+                    self.seed(base_url=endpoint, **options)
+                    loaded, problems = cloud.load_report()
+                    self.assertEqual(problems, [])
+                    self.assertIsNotNone(loaded)
+                    self.assertEqual(loaded.max_input_tokens, options.get('max_input_tokens')
+                                     if type(options.get('max_input_tokens')) is int else None)
+                    self.assertEqual(llm.refine_with_fallback(TEXT), '完整回环结果')
+                    path, payload = requests[-1]
+                    self.assertEqual(path, '/v1/chat/completions')
+                    self.assertEqual(payload['max_tokens'], options.get('max_tokens', 1024))
+                    self.assertNotIn('max_input_tokens', payload)
+                    self.assertIn(TEXT, payload['messages'][-1]['content'])
+                    self.assertTrue(payload['messages'][-1]['content'].endswith('末尾验收标记'))
+            self.assertEqual(len(requests), 5)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
 
     def test_key_hidden_from_config_and_endpoint_repr(self):
         self.seed()
@@ -162,6 +218,7 @@ class LlmInputBudgetTest(unittest.TestCase):
         self.seed()
         echoed = "x" * 490 + VALID["api_key"] + " access denied"
         error = urllib.error.HTTPError("https://provider.test/v1", 403, "Forbidden", {}, io.BytesIO(echoed.encode()))
+        self.addCleanup(error.close)
         with mock.patch("urllib.request.urlopen", side_effect=error):
             self.assertEqual(llm.refine_with_fallback(TEXT), TEXT)
         diagnostic = self.log.call_args.kwargs["error"]
