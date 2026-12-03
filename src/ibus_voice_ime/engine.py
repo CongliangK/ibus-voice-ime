@@ -212,6 +212,16 @@ def _release_voice_owner(engine: "VoiceCustomEngine") -> None:
         _VOICE_OWNER = None
 
 
+def _end_voice_session(engine: "VoiceCustomEngine") -> None:
+    # Cancel, destroy and the processing watchdog all pass here, even when the
+    # recording worker never reached its ASR finally. No HTTP on the GLib thread.
+    asr_done = getattr(engine, "_recording_asr_done", None)
+    if asr_done is not None:
+        asr_done.set()
+        engine._recording_asr_done = None
+    _release_voice_owner(engine)
+
+
 def _forward_voice_hotkey_to_owner(recipient: "VoiceCustomEngine", raw: bool) -> bool:
     """Route a voice hotkey to the engine instance that owns the live recording.
 
@@ -447,6 +457,7 @@ class VoiceCustomEngine(IBus.Engine):
         # 本次 toggle 录音是否为「原文语音输入」（Ctrl+Alt+B）：跳过 LLM 后处理。
         self._voice_raw = False
         self._audio_session: audio_session.AudioSession | None = None
+        self._recording_asr_done: threading.Event | None = None
         self._overlay: voice_overlay.VoiceOverlay | None = None
         self._voice_seen_sound = False
         self._voice_last_sound_at = 0.0
@@ -692,7 +703,7 @@ class VoiceCustomEngine(IBus.Engine):
         global _FOCUSED_ENGINE, _LAST_LIVE_ENGINE
         if _FOCUSED_ENGINE is self:
             _FOCUSED_ENGINE = None
-        _release_voice_owner(self)
+        _end_voice_session(self)
         if _LAST_LIVE_ENGINE is self:
             _LAST_LIVE_ENGINE = None
         _ENGINE_INSTANCES.discard(self)
@@ -1476,7 +1487,7 @@ class VoiceCustomEngine(IBus.Engine):
         # that by the time the user stops talking the model is already loaded
         # and the first /transcribe is near-instant.  Best-effort: any failure
         # is logged and ignored — recording/transcription must not depend on it.
-        self._warm_voice_asr()
+        self._recording_asr_done = self._warm_voice_asr(max_seconds)
         # Do not keep a preedit composition during long recording; on Wayland
         # some clients then stop forwarding the second shortcut to IBus.
         self.update_auxiliary_text(text(f"🎙️ 正在录音，再按 {voice_hotkey.stop_hotkey_label()} 停止……"), True)
@@ -1493,26 +1504,23 @@ class VoiceCustomEngine(IBus.Engine):
         )
         self._add_timeout(100, self._update_recording_status)
 
-    def _warm_voice_asr(self) -> None:
-        """Spawn a daemon thread to pre-load the ASR model onto the GPU.
-
-        Only the Qwen3-ASR backend exposes a ``/warm`` endpoint; for other
-        backends this is a silent no-op.  The warmup runs concurrently with
-        recording (which is itself on a background thread) and never blocks the
-        IBus main loop.  All failures are caught and logged — transcription
-        will still work by acquiring the model on demand at ``/transcribe``.
-        """
+    def _warm_voice_asr(self, max_seconds: int) -> threading.Event | None:
+        """Keep this recording's prewarmed model resident until ASR is done."""
         if not qwen_asr_runtime.selected():
-            return
+            return None
+        done = threading.Event()
 
         def _do_warm() -> None:
             try:
-                ok = qwen_asr_runtime.warm()
-                log_error(f"ASR 预热完成：{'成功' if ok else '跳过/失败（best-effort）'}")
-            except Exception as exc:  # never let warmup escape to the thread
+                # The deadline is only for a lost client; normal completion / cancel
+                # releases immediately. Allow time for WAV close and ASR handoff.
+                hold = max(1, max_seconds) + int(qwen_asr_runtime._timeout("VOICE_IME_QWEN_ASR_TIMEOUT", 180)) + 1
+                qwen_asr_runtime.warm(recording_done=done, hold_seconds=hold)
+            except Exception as exc:  # prewarming is best effort
                 log_error(f"ASR 预热异常（忽略）：{exc}")
 
         threading.Thread(target=_do_warm, name="voice-asr-warmup", daemon=True).start()
+        return done
 
     def _update_recording_status(self) -> bool:
         if self._voice_state != "recording" or self._audio_session is None:
@@ -1574,13 +1582,17 @@ class VoiceCustomEngine(IBus.Engine):
 
         token = self._arm_voice_watchdog()
         skip_llm = self._voice_raw
+        asr_done = self._recording_asr_done  # never release a later recording's lease
 
         def worker() -> None:
             try:
-                wav_path = session.stop()
-                # skip_llm 传给 transcribe：volc-bigmodel 后端据此强制关闭云端
-                # DDC 语义平滑，保证 raw 模式拿到未经云端改写的识别原文。
-                raw = voice.transcribe(wav_path, skip_llm=skip_llm)
+                try:
+                    wav_path = session.stop()
+                    raw = voice.transcribe(wav_path, skip_llm=skip_llm)
+                finally:
+                    # Include WAV sealing and preprocessing, not LLM postprocessing.
+                    if asr_done is not None:
+                        asr_done.set()
                 log_error(f"STT 完成，长度={len(raw)}")
                 # raw 模式（Ctrl+Alt+B）彻底跳过 LLM 后处理分支（min_chars
                 # 逻辑因此不参与）；悬浮窗/状态 detail 也不显示 LLM 开启。
@@ -1620,7 +1632,7 @@ class VoiceCustomEngine(IBus.Engine):
         self._voice_state = "idle"
         self._voice_busy = False
         self._voice_raw = False
-        _release_voice_owner(self)
+        _end_voice_session(self)
         self.update_preedit_text(text(""), 0, False)
         self.update_auxiliary_text(text(""), False)
         if self._overlay is not None:
@@ -1732,7 +1744,7 @@ class VoiceCustomEngine(IBus.Engine):
         self._voice_state = "idle"
         self._audio_session = None
         self._voice_raw = False
-        _release_voice_owner(self)
+        _end_voice_session(self)
         log_error(f"语音输入完成：error={bool(error)}, result_len={len(result or '')}")
         self.update_preedit_text(text(""), 0, False)
         self.update_auxiliary_text(text(""), False)

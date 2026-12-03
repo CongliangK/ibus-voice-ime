@@ -13,6 +13,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from ibus_voice_ime import config
 from ibus_voice_ime.asr import sidecar_http
@@ -21,6 +22,7 @@ from ibus_voice_ime.asr.qwen_errors import QwenVramError, cuda_memory_error_code
 
 _MODEL = None
 _MODEL_ID = ""
+_MAX_RECORDING_HOLD_SECONDS = 86400
 
 def _dtype(name: str):
     import torch  # type: ignore
@@ -122,7 +124,8 @@ class ModelManager:
                            the cost the probe exists to avoid).
 
     An idle watchdog moves the active model to CPU RAM after ``idle_timeout``
-    seconds, freeing VRAM; the next request re-probes (state -> None branch).
+    seconds when no recording lease is live, freeing VRAM; the next request
+    re-probes (state -> None branch).
 
     Only the ``transformers`` backend participates.  ``Qwen3ASRModel`` and
     ``Qwen3ForcedAligner`` cache ``self.device`` in ``__init__``, so after each
@@ -162,6 +165,7 @@ class ModelManager:
         self._idle_timeout = float(idle_timeout)
         self._interval = max(0.5, float(check_interval))
         self._lock = threading.RLock()
+        self._recording_leases: dict[str, float] = {}  # token -> monotonic expiry
         self._last_activity = time.monotonic()
         self._load_error: str = ""  # last acquire_for_inference failure, exposed via /health
         self._load_failed_at = 0.0
@@ -194,6 +198,27 @@ class ModelManager:
 
     def touch(self) -> None:
         self._last_activity = time.monotonic()
+
+    def _prune_recording_leases_locked(self, now: float) -> None:
+        expired = [token for token, expiry in self._recording_leases.items() if expiry <= now]
+        for token in expired:
+            del self._recording_leases[token]
+
+    def register_recording_lease_locked(self, hold_seconds: int) -> str:
+        """Called by a successful warm while it still holds the inference lock."""
+        now = time.monotonic()
+        # Also prune here when idle offloading (and thus the watchdog) is disabled.
+        self._prune_recording_leases_locked(now)
+        token = uuid4().hex
+        self._recording_leases[token] = now + min(hold_seconds, _MAX_RECORDING_HOLD_SECONDS)
+        return token
+
+    def release_recording_lease(self, token: str) -> None:
+        with self._lock:
+            now = time.monotonic()
+            self._prune_recording_leases_locked(now)
+            if self._recording_leases.pop(token, None) is not None:
+                self._last_activity = now
 
     @property
     def load_error(self) -> str:
@@ -306,15 +331,19 @@ class ModelManager:
     def _run(self) -> None:
         while not self._stop.wait(self._interval):
             try:
-                with self._lock:
-                    if self._active is None:
-                        continue
-                    if time.monotonic() - self._last_activity < self._idle_timeout:
-                        continue
-                    self._to_cpu_locked(self._active)
+                self._check_idle()
             except Exception as exc:  # watchdog must never die
                 print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
                       f"Qwen3-ASR model manager watchdog check failed: {exc}", flush=True)
+
+    def _check_idle(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            self._prune_recording_leases_locked(now)
+            if self._active is None or self._recording_leases:
+                return
+            if self._idle_timeout > 0 and now - self._last_activity >= self._idle_timeout:
+                self._to_cpu_locked(self._active)
 
     def _probe_free_vram_mib(self) -> int | None:
         """Return free GPU VRAM in MiB, or None if torch/CUDA is unavailable.
@@ -641,28 +670,57 @@ def _handle_warm(handler: BaseHTTPRequestHandler) -> None:
     repeatedly; ``acquire_for_inference`` no-ops when the wanted model is
     already active.
     """
-    # Consume the (empty) request body so the connection can be reused.
-    sidecar_http.read_json_payload(handler.headers, handler.rfile)
-    if _MANAGER is not None:
-        _MANAGER.acquire_for_inference()
+    payload = sidecar_http.read_json_payload(handler.headers, handler.rfile)
+    manager = _MANAGER
+    hold_seconds = 0
+    if "hold_seconds" in payload:
+        hold_seconds = payload["hold_seconds"]
+        if type(hold_seconds) is not int or hold_seconds <= 0:
+            raise sidecar_http.RequestError(400, "hold_seconds must be a positive integer")
+        if manager is None:
+            raise sidecar_http.RequestError(503, "recording leases are unavailable")
+    if manager is not None:
+        manager.acquire_for_inference()
     try:
-        active = _MANAGER.active_model() if _MANAGER is not None else _MODEL
-        error = _MANAGER.load_error if _MANAGER is not None else ""
+        active = manager.active_model() if manager is not None else _MODEL
+        error = manager.load_error if manager is not None else ""
         if active is None or error:
-            if _MANAGER is not None and getattr(_MANAGER, "load_error_code", "") in {"cuda_oom", "vram_insufficient"}:
-                raise QwenVramError(error, _MANAGER.load_error_code)
+            if manager is not None and getattr(manager, "load_error_code", "") in {"cuda_oom", "vram_insufficient"}:
+                raise QwenVramError(error, manager.load_error_code)
             raise RuntimeError("no Qwen3-ASR model is active on the GPU" + (f": {error}" if error else ""))
-        active_id = _MANAGER.active_id if _MANAGER is not None else _MODEL_ID
-        active_alias = _MANAGER.active_alias if _MANAGER is not None else None
+        active_id = manager.active_id if manager is not None else _MODEL_ID
+        active_alias = manager.active_alias if manager is not None else None
         print(
             f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Qwen3-ASR warm: "
             f"alias={active_alias} model={active_id}",
             flush=True,
         )
-        _send_json(handler, 200, {"status": "warm", "model": active_id, "alias": active_alias, "loaded": True})
+        body = {"status": "warm", "model": active_id, "alias": active_alias, "loaded": True}
+        token = None
+        if hold_seconds and manager is not None:
+            token = manager.register_recording_lease_locked(hold_seconds)
+            body["recording_lease"] = token
+        try:
+            _send_json(handler, 200, body)
+        except Exception:
+            # No client can release a token it did not receive.
+            if token is not None and manager is not None:
+                manager.release_recording_lease(token)
+            raise
     finally:
-        if _MANAGER is not None:
-            _MANAGER.release_after_inference()
+        if manager is not None:
+            manager.release_after_inference()
+
+
+def _handle_release(handler: BaseHTTPRequestHandler) -> None:
+    payload = sidecar_http.read_json_payload(handler.headers, handler.rfile)
+    token = payload.get("recording_lease")
+    if not isinstance(token, str) or not token:
+        raise sidecar_http.RequestError(400, "recording_lease must be a non-empty string")
+    if _MANAGER is not None:
+        _MANAGER.release_recording_lease(token)
+    _send_json(handler, 200, {"status": "released"})
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "QwenASRSidecar/0.1"
@@ -689,21 +747,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.rstrip("/")
         if path == "/warm":
-            try:
-                _handle_warm(self)
-            except sidecar_http.RequestError as exc:
-                _send_json(self, exc.status, {"error": exc.message})
-            except Exception as exc:
-                import traceback
-
-                traceback.print_exc()
-                _send_json(self, 500, _classified_error_payload(exc))
-            return
-        if path != "/transcribe":
+            handle = _handle_warm
+        elif path == "/release":
+            handle = _handle_release
+        elif path == "/transcribe":
+            handle = _handle_transcribe
+        else:
             _send_json(self, 404, {"error": "not found"})
             return
         try:
-            _handle_transcribe(self)
+            handle(self)
         except sidecar_http.RequestError as exc:
             _send_json(self, exc.status, {"error": exc.message})
         except Exception as exc:

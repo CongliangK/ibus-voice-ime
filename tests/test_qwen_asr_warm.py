@@ -204,8 +204,102 @@ class WarmClientTest(unittest.TestCase):
             os.environ["VOICE_IME_QWEN_ASR"] = qwen
 
     def test_warm_returns_true_on_200(self) -> None:
-        with mock.patch("ibus_voice_ime.asr.qwen_asr_runtime.urllib.request.urlopen", return_value=_FakeResp(200)):
+        with mock.patch.object(urllib.request, "urlopen", return_value=_FakeResp(200)) as urlopen:
             self.assertTrue(qwen_asr_runtime.warm())
+        urlopen.assert_called_once()
+        self.assertEqual(urlopen.call_args.args[0].data, b"{}")
+
+    def test_recording_warm_accepts_legacy_response_without_lease(self) -> None:
+        done = threading.Event()
+        with mock.patch.object(urllib.request, "urlopen", return_value=_FakeResp()) as urlopen, \
+                mock.patch.object(done, "wait") as wait:
+            self.assertTrue(qwen_asr_runtime.warm(recording_done=done, hold_seconds=30))
+        urlopen.assert_called_once()
+        self.assertEqual(json.loads(urlopen.call_args.args[0].data), {"hold_seconds": 30})
+        wait.assert_not_called()
+
+    def test_recording_ended_before_or_during_ensure_skips_warm(self) -> None:
+        for already_done in (True, False):
+            with self.subTest(already_done=already_done):
+                done = threading.Event()
+                if already_done:
+                    done.set()
+
+                def ensure() -> str:
+                    done.set()
+                    return "http://127.0.0.1:18081"
+
+                with mock.patch.object(qwen_asr_runtime, "ensure_server", side_effect=ensure) as ensure_server, \
+                        mock.patch.object(urllib.request, "urlopen") as urlopen:
+                    self.assertFalse(qwen_asr_runtime.warm(recording_done=done, hold_seconds=30))
+                    self.assertEqual(ensure_server.call_count, 0 if already_done else 1)
+                    urlopen.assert_not_called()
+
+    def test_recording_lease_waits_with_server_cap_and_cleans_up_on_expiry(self) -> None:
+        done = threading.Event()
+        warm_response = _FakeResp(body=b'{"status":"warm","loaded":true,"recording_lease":"token-1"}')
+        with mock.patch.object(urllib.request, "urlopen", side_effect=[warm_response, _FakeResp()]) as urlopen:
+            def expire(*, timeout: float) -> bool:
+                urlopen.assert_called_once()  # no release before the wait finishes
+                self.assertEqual(timeout, 86400)
+                return False
+
+            with mock.patch.object(done, "wait", side_effect=expire) as wait:
+                self.assertTrue(qwen_asr_runtime.warm(recording_done=done, hold_seconds=99999))
+            wait.assert_called_once_with(timeout=86400)
+        warm, release = (call.args[0] for call in urlopen.call_args_list)
+        self.assertEqual(json.loads(warm.data), {"hold_seconds": 86400})
+        self.assertEqual(release.full_url, "http://127.0.0.1:18081/release")
+        self.assertEqual(release.get_method(), "POST")
+        self.assertEqual(json.loads(release.data), {"recording_lease": "token-1"})
+
+    def test_late_warm_after_cancel_releases_to_original_url_even_if_release_fails(self) -> None:
+        done = threading.Event()
+        original_url = "http://127.0.0.1:18081"
+        next_url = "http://127.0.0.1:18082"
+
+        def request(req: urllib.request.Request, *, timeout: float) -> _FakeResp:
+            if req.full_url == original_url + "/warm":
+                # Cancel while warm is in flight; the next recording may reuse
+                # a sidecar while this request is still returning its lease.
+                done.set()
+                base_url.return_value = next_url
+                return _FakeResp(body=b'{"status":"warm","loaded":true,"recording_lease":"late-token"}')
+            raise TimeoutError("release timed out")
+
+        with mock.patch.object(qwen_asr_runtime, "base_url", return_value=original_url) as base_url, \
+                mock.patch.object(qwen_asr_runtime, "ensure_server", side_effect=base_url) as ensure_server, \
+                mock.patch.object(qwen_asr_runtime, "recover_timeout") as recover, \
+                mock.patch.object(urllib.request, "urlopen", side_effect=request) as urlopen, \
+                mock.patch.object(done, "wait", wraps=done.wait) as wait:
+            self.assertTrue(qwen_asr_runtime.warm(recording_done=done, hold_seconds=30))
+        ensure_server.assert_called_once_with()
+        base_url.assert_called_once_with()
+        recover.assert_not_called()
+        self.assertEqual(urlopen.call_count, 2)
+        release_call = urlopen.call_args
+        self.assertEqual(release_call.args[0].full_url, original_url + "/release")
+        self.assertEqual(json.loads(release_call.args[0].data), {"recording_lease": "late-token"})
+        self.assertGreater(release_call.kwargs["timeout"], 0)
+        self.assertLessEqual(release_call.kwargs["timeout"], 5)
+        wait.assert_called_once_with(timeout=30)
+
+    def test_only_legacy_warm_recovers_on_timeout(self) -> None:
+        done = threading.Event()
+        owner = mock.Mock()
+
+        def timeout(*_args, **_kwargs) -> None:
+            done.set()
+            raise urllib.error.URLError(TimeoutError("warm timed out"))
+
+        with mock.patch.object(qwen_asr_runtime, "_PROCESS", owner), \
+                mock.patch.object(qwen_asr_runtime, "recover_timeout") as recover, \
+                mock.patch.object(urllib.request, "urlopen", side_effect=timeout) as urlopen:
+            self.assertFalse(qwen_asr_runtime.warm(recording_done=done, hold_seconds=30))
+            urlopen.assert_called_once()
+            recover.assert_not_called()
+            self.assertFalse(qwen_asr_runtime.warm())
+            recover.assert_called_once_with(owner)
 
     def test_warm_does_not_trust_200_without_loaded_model(self) -> None:
         for body in (b'{"status":"warm"}', b'{"status":"warm","loaded":false}', b'[]', b'not json'):
