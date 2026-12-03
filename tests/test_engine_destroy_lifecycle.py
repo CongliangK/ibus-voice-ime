@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -138,7 +139,7 @@ class EngineDestroyLifecycleTest(unittest.TestCase):
         owner.update_preedit_text = mock.Mock()
         owner.update_auxiliary_text = mock.Mock()
         owner._flush_composition_before_voice = mock.Mock()
-        owner._warm_voice_asr = mock.Mock()
+        owner._warm_voice_asr = mock.Mock(side_effect=lambda _seconds: threading.Event())
         self.engine._ENGINE_INSTANCES.add(owner)
         self.addCleanup(self.engine._ENGINE_INSTANCES.discard, owner)
         return owner
@@ -206,6 +207,32 @@ class EngineDestroyLifecycleTest(unittest.TestCase):
         self.assertIs(new._audio_session, new_session)
         self.assertTrue(new_session.active)
         self.assertEqual(new_session.cancel_calls, 0)
+
+    def test_hold_covers_stop_and_asr_but_not_postprocessing(self):
+        e = self.engine
+        owner = self._engine()
+        owner._begin_toggle_voice_recording(raw=True)
+        done = owner._recording_asr_done
+        owner._stop_toggle_voice_recording()
+        worker = e.threading.Thread.call_args.kwargs["target"]
+        states = []
+        e.voice.transcribe.side_effect = lambda *_, **__: states.append(done.is_set()) or "raw"
+        e.voice.postprocess.side_effect = lambda *_, **__: states.append(done.is_set()) or "final"
+        worker()
+        self.assertEqual(states, [False, True])
+        e.voice.postprocess.assert_called_once_with("raw", skip_llm=True)
+
+    def test_cancelled_or_destroyed_recording_releases_only_its_own_hold(self):
+        owner = self._engine()
+        owner._begin_toggle_voice_recording()
+        first = owner._recording_asr_done
+        owner._cancel_toggle_voice_recording()
+        self.assertTrue(first.is_set())
+        owner._begin_toggle_voice_recording()
+        second = owner._recording_asr_done
+        self.assertFalse(second.is_set())
+        owner.do_destroy()
+        self.assertTrue(second.is_set())
 
     def test_fixed_worker_completion_is_discarded_after_destroy(self):
         owner = self._engine()

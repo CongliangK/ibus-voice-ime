@@ -504,41 +504,64 @@ def transcribe(wav_path: str) -> str:
     return str(result.get("text") or "").strip()
 
 
-def warm() -> bool:
-    """Pre-load the Qwen3-ASR model onto the GPU without transcribing.
+def warm(*, recording_done: threading.Event | None = None, hold_seconds: int = 0) -> bool:
+    """Pre-load the Qwen3-ASR model without transcribing, best effort.
 
-    Called when voice recording begins so the model is already resident on the
-    GPU by the time the user stops talking, making the first ``/transcribe``
-    after stop a near-instant cache hit.  Best-effort: any failure (sidecar not
-    selected, not reachable, HTTP error) returns ``False`` and is logged by the
-    caller — warmup must never break the recording/transcription flow.
+    With a recording event, this worker keeps any lease until the recording
+    ends or the hold expires. Old sidecars may warm without issuing a lease.
     """
-    if not selected():
+    if not selected() or (recording_done is not None and recording_done.is_set()):
         return False
     try:
         url = ensure_server()
     except Exception as exc:
         _log(f"ASR 预热跳过（ensure_server 失败）：{exc}")
         return False
-    # Give warmup the full sidecar start window: the first warm may itself
-    # trigger model loading (~10s from disk on first use, ~1s RAM->GPU after).
+
+    # Match the server's lease cap for both the request and the local wait.
+    hold = min(86400, max(0, hold_seconds)) if recording_done is not None else 0
+    # Give warmup the full sidecar start window: it may trigger model loading.
     timeout = _timeout("VOICE_IME_QWEN_ASR_START_TIMEOUT", 120.0)
     request_process = _PROCESS
     req = urllib.request.Request(
         url + "/warm",
-        data=b"{}",
+        data=json.dumps({"hold_seconds": hold}).encode("utf-8") if hold else b"{}",
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    if recording_done is not None and recording_done.is_set():
+        return False
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - local endpoint
             info = json.loads(resp.read(65536).decode("utf-8"))
-            return 200 <= resp.status < 300 and isinstance(info, dict) and info.get("status") == "warm" and info.get("loaded") is True
+            if not (200 <= resp.status < 300 and isinstance(info, dict)
+                    and info.get("status") == "warm" and info.get("loaded") is True):
+                return False
     except Exception as exc:
-        if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError):
+        # A recording-scoped timeout can arrive after another recording has
+        # reused the same process. Only legacy warm calls may recover it.
+        if recording_done is None and (
+            isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
+        ):
             recover_timeout(request_process)
         _log(f"ASR 预热失败（best-effort，忽略）：{exc}")
         return False
+
+    lease = info.get("recording_lease")
+    if recording_done is not None and isinstance(lease, str) and lease:
+        recording_done.wait(timeout=hold)
+        release = urllib.request.Request(
+            url + "/release",
+            data=json.dumps({"recording_lease": lease}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(release, timeout=2.0):  # noqa: S310 - same sidecar
+                pass
+        except Exception as exc:
+            _log(f"ASR 录音租约释放失败（best-effort，忽略）：{exc}")
+    return True
 
 
 def shutdown() -> None:

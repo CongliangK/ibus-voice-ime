@@ -353,6 +353,68 @@ class WatchdogTest(unittest.TestCase):
             m.stop()
         self.assertIn("0.6b", evicted)
 
+    def test_overlapping_leases_hold_until_last_release_then_normal_idle_timeout(self) -> None:
+        m = _make_manager(idle_timeout=5)
+        m._set_state_for_test("1.7b")
+        now = 100.0
+        with mock.patch.object(qwen_asr_server.time, "monotonic", side_effect=lambda: now), \
+             mock.patch.object(m, "_to_cpu_locked") as offload:
+            m.acquire_for_inference()
+            try:
+                older = m.register_recording_lease_locked(60)
+                newer = m.register_recording_lease_locked(60)
+            finally:
+                m.release_after_inference()
+
+            now = 106.0
+            m._check_idle()
+            offload.assert_not_called()
+            m.release_recording_lease(older)
+            now = 112.0
+            m._check_idle()
+            offload.assert_not_called()  # Releasing the older lease cannot release the newer one.
+
+            m.release_recording_lease(newer)
+            now = 116.0
+            m.release_recording_lease(older)  # A repeated release cannot delay offload.
+            m._check_idle()
+            offload.assert_not_called()
+            now = 117.0
+            m._check_idle()
+            offload.assert_called_once_with("1.7b")
+
+    def test_expired_leases_do_not_keep_model_resident(self) -> None:
+        m = _make_manager(idle_timeout=5)
+        m._set_state_for_test("1.7b")
+        now = 100.0
+        with mock.patch.object(qwen_asr_server.time, "monotonic", side_effect=lambda: now), \
+             mock.patch.object(m, "_to_cpu_locked") as offload:
+            with m._lock:
+                short = m.register_recording_lease_locked(9)
+                m.register_recording_lease_locked(10)  # Simulate a lost connection, with no release.
+                m.touch()
+            now = 109.0
+            m.release_recording_lease(short)  # Too late to grant a fresh idle timeout.
+            m._check_idle()
+            offload.assert_not_called()
+            now = 110.0
+            m._check_idle()
+            self.assertEqual(m._recording_leases, {})
+            offload.assert_called_once_with("1.7b")
+
+    def test_expired_leases_are_pruned_even_when_watchdog_disabled(self) -> None:
+        m = _make_manager(idle_timeout=0)
+        now = 100.0
+        with mock.patch.object(qwen_asr_server.time, "monotonic", side_effect=lambda: now):
+            with m._lock:
+                m.register_recording_lease_locked(1)
+                now = 101.0
+                newest = m.register_recording_lease_locked(1)
+            self.assertEqual(set(m._recording_leases), {newest})
+            now = 102.0
+            m.release_recording_lease("unknown")
+            self.assertEqual(m._recording_leases, {})
+
 
 # --------------------------------------------------------------------------- #
 # Runtime: downgrade-aware server matching.
